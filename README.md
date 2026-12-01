@@ -199,3 +199,7 @@ network access required (the HTTP layer is mocked).
   `403`) when it does not, so a path cannot be probed. With a scoped key, `get_attachment` can
   therefore report "not found" for a path that exists. A key with unrestricted `read:archive` is
   unaffected.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Please report security issues privately as described in [SECURITY.md](SECURITY.md).
