@@ -9,6 +9,7 @@ import {
   formatEmail,
   formatIntegrityResults,
   formatSearchResults,
+  formatSuggestions,
   formatThread,
   safeAttachmentFilename,
   snippet,
@@ -337,5 +338,25 @@ describe("formatThread", () => {
     const last = formatThread(thread, "id-28", "Angebot Dach").split("\n");
     assert.equal(last[1], "    … 8 earlier, oldest 2026-03-01");
     assert.match(last.at(-1)!, /^→ 28\. /);
+  });
+});
+
+describe("formatSuggestions", () => {
+  it("lists the values and names the filter to use them in", () => {
+    const out = formatSuggestions("from", " ali ", ["alice@example.com", "alina@example.org"]);
+    assert.equal(
+      out,
+      '2 sender addresses matching "ali", most frequent first:\n- alice@example.com\n- alina@example.org\n\n' +
+        "Use them as the `from` filter of search_archive.",
+    );
+  });
+
+  it("hints at narrowing when the server's top-10 cap is reached", () => {
+    const values = Array.from({ length: 10 }, (_, i) => `box${i}@example.com`);
+    assert.match(formatSuggestions("mailboxes", "", values), /^10 mailboxes \(archived accounts\), most frequent first \(top 10 only/);
+  });
+
+  it("says so when nothing matches", () => {
+    assert.equal(formatSuggestions("from", "zzz", []), 'No sender addresses matching "zzz" found in the archive.');
   });
 });

@@ -5,6 +5,7 @@ import type {
   IntegrityCheckResult,
   SearchParams,
   SearchResponse,
+  SuggestField,
   ThreadEmail,
 } from "./client.js";
 
@@ -104,6 +105,23 @@ function formatHits(hits: SearchResponse["hits"], offset: number): string {
   });
 
   return blocks.join("\n\n");
+}
+
+/** Render value suggestions as a list ready to paste into the matching search filter. */
+export function formatSuggestions(field: SuggestField, query: string, values: string[]): string {
+  const what = field === "from" ? "sender addresses" : "mailboxes (archived accounts)";
+  const matching = query.trim() ? ` matching "${query.trim()}"` : "";
+  if (values.length === 0) {
+    return `No ${what}${matching} found in the archive.`;
+  }
+  return [
+    `${values.length} ${what}${matching}, most frequent first` +
+      (values.length >= 10 ? " (top 10 only; type more to narrow)" : "") +
+      ":",
+    ...values.map((v) => `- ${v}`),
+    "",
+    `Use them as the \`${field}\` filter of search_archive.`,
+  ].join("\n");
 }
 
 /** Render a single email's metadata, attachment list, and body. */

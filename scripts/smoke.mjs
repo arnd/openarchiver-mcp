@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-const EXPECTED = ["search_archive", "get_email", "get_attachment", "check_integrity"];
+const EXPECTED = ["search_archive", "suggest_archive_values", "get_email", "get_attachment", "check_integrity"];
 
 // The version a client shows for this server comes from serverInfo, so it must track
 // package.json. It was hardcoded (and stale by three releases) until v1.3.1.
