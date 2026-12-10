@@ -7,6 +7,7 @@ import {
   classifyAttachment,
   formatBytes,
   formatEmail,
+  formatHeaderLines,
   formatIntegrityResults,
   formatSearchResults,
   formatSuggestions,
@@ -135,6 +136,13 @@ describe("formatEmail", () => {
     assert.doesNotMatch(formatEmail(detail, ""), /Archived:/);
     const out = formatEmail({ ...detail, archivedAt: "2026-12-01T08:00:00.000Z" }, "");
     assert.match(out, /Date: 2026-05-02T00:15:29\.000Z\nArchived: 2026-12-01T08:00:00\.000Z\n/);
+  });
+
+  it("puts the header block before the body only when asked", () => {
+    assert.doesNotMatch(formatEmail(detail, "Hi"), /--- Headers ---/);
+    const out = formatEmail(detail, "Hi", "Received: from a\nX-Spam: no");
+    assert.match(out, /\n--- Headers ---\nReceived: from a\nX-Spam: no\n\n--- Body ---\nHi$/);
+    assert.match(formatEmail(detail, "Hi", ""), /--- Headers ---\n\(raw message not available\)/);
   });
 
   it("handles a missing body", () => {
@@ -358,5 +366,27 @@ describe("formatSuggestions", () => {
 
   it("says so when nothing matches", () => {
     assert.equal(formatSuggestions("from", "zzz", []), 'No sender addresses matching "zzz" found in the archive.');
+  });
+});
+
+describe("formatHeaderLines", () => {
+  it("keeps order and folded lines, normalising CRLF", () => {
+    const out = formatHeaderLines([
+      { line: "Received: from mx2\r\n\tby mx1; Mon, 1 Jun 2026" },
+      { line: "Received: from client by mx2" },
+      { line: "Subject: hi" },
+    ]);
+    assert.equal(out, "Received: from mx2\n\tby mx1; Mon, 1 Jun 2026\nReceived: from client by mx2\nSubject: hi");
+  });
+
+  it("cuts on a header boundary and counts what was left out", () => {
+    const lines = Array.from({ length: 5 }, (_, i) => ({ line: `X-H${i}: ${"v".repeat(40)}` }));
+    const out = formatHeaderLines(lines, 100);
+    assert.equal(out.split("\n").length, 3);
+    assert.match(out, /^X-H0: v+\nX-H1: v+\n… 3 more header\(s\) left out \(over 100 characters\)\.$/);
+  });
+
+  it("always shows at least the first header, however long", () => {
+    assert.equal(formatHeaderLines([{ line: "X-Long: " + "v".repeat(50) }], 10), "X-Long: " + "v".repeat(50));
   });
 });

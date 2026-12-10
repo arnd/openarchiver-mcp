@@ -14,6 +14,7 @@ import {
   classifyAttachment,
   describeSearchFilters,
   formatEmail,
+  formatHeaderLines,
   formatIntegrityResults,
   formatSearchResults,
   formatSuggestions,
@@ -254,15 +255,25 @@ async function main(): Promise<void> {
         "Fetch a single archived email by id: metadata (incl. sent and archived time), full body text, the list of attachments " +
         "(each with a `storagePath` you can pass to `get_attachment`), and — if it belongs to a " +
         "conversation — a compact thread overview (date, sender and id of each message, the open one " +
-        "marked; subjects only where they differ). Open another thread message by passing its id to get_email.",
+        "marked; subjects only where they differ). Open another thread message by passing its id to get_email. " +
+        "With includeHeaders, also the original header block (Received chain, Authentication-Results, " +
+        "DKIM/ARC signatures, List-*, …) for questions about delivery path, spoofing or mailing lists.",
       inputSchema: {
         id: z.string().min(1).describe("The archived email id, as returned by search_archive."),
+        includeHeaders: z
+          .boolean()
+          .optional()
+          .describe(
+            "Also return the original message headers, in their original order (default false; " +
+              "they can be long, so only ask when needed).",
+          ),
       },
     },
-    async ({ id }) => {
+    async ({ id, includeHeaders }) => {
       try {
         const detail = await getClient().getEmail(id);
         let body = "";
+        let headers = includeHeaders ? "" : undefined;
         if (detail.raw?.data?.length) {
           const parsed = await simpleParser(Buffer.from(detail.raw.data));
           if (parsed.text) {
@@ -270,8 +281,9 @@ async function main(): Promise<void> {
           } else if (parsed.html) {
             body = stripHtml(parsed.html);
           }
+          if (includeHeaders) headers = formatHeaderLines(parsed.headerLines ?? []);
         }
-        return text(formatEmail(detail, body));
+        return text(formatEmail(detail, body, headers));
       } catch (err) {
         return errorResult(err);
       }

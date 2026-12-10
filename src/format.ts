@@ -124,8 +124,32 @@ export function formatSuggestions(field: SuggestField, query: string, values: st
   ].join("\n");
 }
 
-/** Render a single email's metadata, attachment list, and body. */
-export function formatEmail(detail: EmailDetail, body: string): string {
+/** Max characters of the header block in get_email (long Received chains, ARC sets, …). */
+export const HEADERS_MAX_CHARS = 20_000;
+
+/**
+ * The original header block, one header per entry as it appeared in the message (folded
+ * continuation lines kept), in the original order -- so Received chains read top (last hop)
+ * to bottom (first hop). Cut at `maxChars` on a header boundary, saying how many were left out.
+ */
+export function formatHeaderLines(lines: readonly { line: string }[], maxChars = HEADERS_MAX_CHARS): string {
+  const out: string[] = [];
+  let used = 0;
+  for (const { line } of lines) {
+    const text = line.replace(/\r\n/g, "\n");
+    if (used + text.length > maxChars && out.length > 0) {
+      out.push(`… ${lines.length - out.length} more header(s) left out (over ${maxChars} characters).`);
+      break;
+    }
+    out.push(text);
+    used += text.length + 1;
+  }
+  return out.join("\n");
+}
+
+/** Render a single email's metadata, attachment list, and body. `headers`, when given, is the
+ * pre-rendered original header block (see formatHeaderLines), shown before the body. */
+export function formatEmail(detail: EmailDetail, body: string, headers?: string): string {
   const from = detail.senderName
     ? `${detail.senderName} <${detail.senderEmail ?? ""}>`
     : detail.senderEmail || "?";
@@ -162,6 +186,10 @@ export function formatEmail(detail: EmailDetail, body: string): string {
 
   const thread = formatThread(detail.thread, detail.id, detail.subject);
   if (thread) lines.push("", thread);
+
+  if (headers !== undefined) {
+    lines.push("", "--- Headers ---", headers.trim() || "(raw message not available)");
+  }
 
   lines.push("", "--- Body ---", body.trim() || "(no text body)");
   return lines.join("\n");
