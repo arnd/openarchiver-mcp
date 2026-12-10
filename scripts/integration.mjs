@@ -210,6 +210,22 @@ async function runMcpAssertions(apiKey) {
     assert.equal(hitCount(toBob), 0, `notFrom did not exclude the sender:\n${toBob}`);
     console.log("  search_archive filters ok (from, notFrom, to, dates, hasAttachments, sort)");
 
+    // 1b'. cc/bcc check only their own field: Carol is Cc of the first mail, Dave Bcc of the
+    //      second, Bob is in To of both. OpenArchiver 0.7.0+ filters server-side; older versions
+    //      get the client fallback (`to` on the server, exact cc/bcc check on the page), which
+    //      must give the same hits and say so in the output.
+    const ccCarol = await searchWith({ keywords: NEEDLE, cc: ["carol@example.com"] });
+    assert.equal(hitCount(ccCarol), 1, `cc filter:\n${ccCarol}`);
+    assert.match(ccCarol, /first archived message/);
+    assert.match(ccCarol, /^ {3}cc: carol@example\.com$/m, `hit did not list its cc:\n${ccCarol}`);
+    const ccBob = await searchWith({ keywords: NEEDLE, cc: ["bob@example.com"] });
+    assert.equal(hitCount(ccBob), 0, `cc must not match a To recipient:\n${ccBob}`);
+    const bccDave = await searchWith({ keywords: NEEDLE, bcc: ["dave@example.com"] });
+    assert.equal(hitCount(bccDave), 1, `bcc filter:\n${bccDave}`);
+    assert.match(bccDave, /message with attachment/);
+    const fallback = /cannot filter by cc\/bcc itself/.test(ccCarol);
+    console.log(`  search_archive cc/bcc ok (${fallback ? "client-side fallback, OpenArchiver < 0.7.0" : "server-side"})`);
+
     // 1c. get_email lists the thread: Bob's reply (In-Reply-To the first mail) shares its thread.
     //     References only, the open email marked, and the subject elided where it is just "Re:".
     const replySearch = await searchWith({ keywords: "THREADREPLYNEEDLE" });
@@ -227,6 +243,7 @@ async function runMcpAssertions(apiKey) {
     // 2. get_email returns metadata + body for that id.
     const email = toolText(await client.callTool({ name: "get_email", arguments: { id } }));
     assert.match(email, new RegExp(NEEDLE), "get_email output did not contain the needle");
+    assert.match(email, /^Archived: \d{4}-\d{2}-\d{2}T/m, `get_email did not show the archive time:\n${email}`);
 
     // 3. check_integrity re-hashes that email in storage and must report a clean bill.
     const integrity = toolText(await client.callTool({ name: "check_integrity", arguments: { id } }));

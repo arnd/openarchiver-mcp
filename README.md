@@ -16,8 +16,8 @@ It is a thin, typed wrapper around the OpenArchiver REST API and exposes four to
 
 | Tool | What it does |
 |------|--------------|
-| `search_archive` | Full-text search across archived emails (subject, body, **and extracted attachment text**), optionally narrowed by **filters**: sender / recipient / mailbox (exact or `*@domain`, `name@*`, also as exclusions), date range, with/without attachments, which parts to search in, and sort order (newest, oldest, relevance). Keywords are optional when a filter is set. Returns compact hits, each with an `id`. Filters need OpenArchiver 0.5.2+; older versions silently ignore them. |
-| `get_email` | Fetch one email by id: metadata, full body, an attachment list (each with a `storagePath`), and for replies/conversations a compact **thread overview** — one line per message (date, sender, id; subject only where it differs from `Re:`/`AW:`), the open one marked, at most 20 around it. References only; open another message with its id. |
+| `search_archive` | Full-text search across archived emails (subject, body, **and extracted attachment text**), optionally narrowed by **filters**: sender / recipient / mailbox (exact or `*@domain`, `name@*`, also as exclusions), **Cc / Bcc only** (exact addresses), date range, with/without attachments, which parts to search in, and sort order (newest, oldest, relevance). Keywords are optional when a filter is set. Returns compact hits, each with an `id`. Filters need OpenArchiver 0.5.2+; older versions silently ignore them. Cc/Bcc are filtered by the server from 0.7.0; against 0.5.2–0.6.x the MCP applies them to each returned page itself and says so in the output. |
+| `get_email` | Fetch one email by id: metadata (incl. sent and archived time), full body, an attachment list (each with a `storagePath`), and for replies/conversations a compact **thread overview** — one line per message (date, sender, id; subject only where it differs from `Re:`/`AW:`), the open one marked, at most 20 around it. References only; open another message with its id. |
 | `check_integrity` | Re-compute the SHA-256 hashes of an archived email and its attachments and compare them against the hashes stored at archival time — proof that a message has not been altered or corrupted in storage. |
 | `get_attachment` | Download an attachment by its `storagePath`. Default returns it inline (text → text, images → image content, other binaries → base64). With `mode: "file"` it saves the bytes to a server-managed temp file and returns only the path — handy for large binaries to keep base64 out of the context (path only usable when the server runs locally; the server picks the path, callers can't). |
 
@@ -29,7 +29,7 @@ All operations are **read-only**.
 - An OpenArchiver instance and an **API key** with the permissions `search:archive` and `read:archive`
   (create one in OpenArchiver under *Settings → API keys*, or via `POST /api/v1/api-keys`).
 
-> **OpenArchiver compatibility:** developed and tested against **OpenArchiver 0.6.x** (REST API `v1`).
+> **OpenArchiver compatibility:** developed and tested against **OpenArchiver 0.6.x and 0.7.x** (REST API `v1`).
 > CI tests the two newest OSS releases plus the current upstream `main` snapshot (exact versions in
 > [`.github/oa-snapshot.json`](.github/oa-snapshot.json)). OpenArchiver has no stable public OpenAPI
 > spec yet, so other versions may differ; earlier releases of this package were also tested against 0.5.2.

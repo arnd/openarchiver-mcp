@@ -14,6 +14,11 @@ export interface SearchFilters {
   /** Matches To, Cc or Bcc. */
   to?: string[];
   notTo?: string[];
+  /** Only the Cc field, exact addresses (no patterns). OpenArchiver 0.7.0+ filters this
+   * server-side; on older versions the client falls back, see {@link OpenArchiverClient.search}. */
+  cc?: string[];
+  /** Only the Bcc field, exact addresses (no patterns). Same version notes as `cc`. */
+  bcc?: string[];
   /** Mailbox owner, i.e. the account an email was archived from. */
   mailboxes?: string[];
   /** Inclusive, UTC, yyyy-mm-dd. */
@@ -32,7 +37,7 @@ export interface SearchParams extends SearchFilters {
   matchingStrategy?: MatchingStrategy;
 }
 
-const LIST_FILTERS = ["from", "notFrom", "to", "notTo", "mailboxes"] as const;
+const LIST_FILTERS = ["from", "notFrom", "to", "notTo", "cc", "bcc", "mailboxes"] as const;
 
 /** True when at least one structured filter is set (searchIn/sort only shape a keyword search). */
 export function hasSearchFilters(params: SearchFilters): boolean {
@@ -87,6 +92,22 @@ export interface SearchResponse {
   limit: number;
   totalPages: number;
   processingTimeMs: number;
+  /** Set by the client (never by the API) when the server could not apply the cc/bcc filters
+   * itself (OpenArchiver before 0.7.0) and they were applied to this page of hits instead. */
+  ccBccFallback?: { pageHits: number; kept: number };
+}
+
+/** An address the way the search index stores it: trimmed and lower-cased. */
+const normalizeAddress = (value: string): string => value.trim().toLowerCase();
+
+/** Does a hit satisfy the cc and bcc filters (any listed address in that one field)? */
+export function matchesCcBcc(hit: SearchHit, params: Pick<SearchFilters, "cc" | "bcc">): boolean {
+  const check = (wanted: string[] | undefined, actual: string[] | undefined) => {
+    if (!wanted?.length) return true;
+    const have = new Set((actual ?? []).map(normalizeAddress));
+    return wanted.some((address) => have.has(normalizeAddress(address)));
+  };
+  return check(params.cc, hit.cc) && check(params.bcc, hit.bcc);
 }
 
 export interface EmailAttachment {
@@ -111,6 +132,8 @@ export interface EmailDetail {
   hasAttachments?: boolean;
   storagePath?: string;
   attachments?: EmailAttachment[];
+  /** When OpenArchiver stored the email (ISO timestamp); differs from sentAt for imported mail. */
+  archivedAt?: string;
   /** All emails of this email's thread (including itself), oldest first. */
   thread?: ThreadEmail[] | null;
   /** Raw RFC822 message, serialized as a Node Buffer (`{ type: "Buffer", data: number[] }`). */
@@ -268,11 +291,50 @@ export class OpenArchiverClient {
   async search(params: SearchParams): Promise<SearchResponse> {
     if (!params.keywords?.trim() && !hasSearchFilters(params)) {
       throw new OpenArchiverError(
-        "Provide keywords, or at least one filter (from, to, notFrom, notTo, mailboxes, dateFrom, dateTo, hasAttachments).",
+        "Provide keywords, or at least one filter (from, to, notFrom, notTo, cc, bcc, mailboxes, dateFrom, dateTo, hasAttachments).",
       );
     }
-    const res = await this.request(`/search?${buildSearchQuery(params).toString()}`);
-    return (await this.json(res)) as SearchResponse;
+    const wantsCcBcc = Boolean(params.cc?.length || params.bcc?.length);
+    if (!wantsCcBcc || (await this.supportsCcBccFilters())) {
+      return (await this.json(await this.request(`/search?${buildSearchQuery(params).toString()}`))) as SearchResponse;
+    }
+
+    // OpenArchiver before 0.7.0 ignores cc/bcc and would return unfiltered hits. Narrow the
+    // server-side search with the `to` filter instead -- it matches To, Cc *or* Bcc, so it is a
+    // superset of the cc/bcc match (if the caller set `to` too, that already narrows enough) --
+    // and apply the exact cc/bcc check to the returned page here.
+    const { cc, bcc, ...rest } = params;
+    const serverParams: SearchParams = rest.to?.length ? rest : { ...rest, to: [...(cc ?? []), ...(bcc ?? [])] };
+    const data = (await this.json(
+      await this.request(`/search?${buildSearchQuery(serverParams).toString()}`),
+    )) as SearchResponse;
+    const pageHits = data.hits?.length ?? 0;
+    const hits = (data.hits ?? []).filter((hit) => matchesCcBcc(hit, { cc, bcc }));
+    return { ...data, hits, ccBccFallback: { pageHits, kept: hits.length } };
+  }
+
+  private ccBccProbe?: Promise<boolean>;
+
+  /**
+   * Whether the server applies the `cc`/`bcc` search filters (OpenArchiver 0.7.0+). There is no
+   * version endpoint, so this probes once per client: 0.7.0+ refuses a wildcard in `cc` with 400
+   * before searching, while older versions ignore the unknown parameter and answer 200. The
+   * probe's date filter lies far in the future, so an old server's search is empty and cheap.
+   */
+  supportsCcBccFilters(): Promise<boolean> {
+    this.ccBccProbe ??= (async () => {
+      try {
+        const res = await this.request("/search?keywords=probe&dateFrom=2999-01-01&cc=*&limit=1");
+        await res.body?.cancel().catch(() => {});
+        return false;
+      } catch (err) {
+        if (err instanceof OpenArchiverError && err.status === 400) return true;
+        throw err;
+      }
+    })();
+    // A failed probe (network, auth) must not be cached: the next search should try again.
+    this.ccBccProbe.catch(() => (this.ccBccProbe = undefined));
+    return this.ccBccProbe;
   }
 
   async getEmail(id: string): Promise<EmailDetail> {

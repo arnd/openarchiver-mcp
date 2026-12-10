@@ -2,6 +2,7 @@ From alice@example.com Mon Jun 01 09:00:00 2026
 Date: Mon, 01 Jun 2026 09:00:00 +0000
 From: Alice Example <alice@example.com>
 To: Bob Example <bob@example.com>
+Cc: Carol Example <carol@example.com>
 Subject: MCPINTEGRATIONNEEDLE first archived message
 Message-ID: <needle-0001@example.com>
 Content-Type: text/plain; charset=utf-8
@@ -18,6 +19,7 @@ From alice@example.com Mon Jun 01 10:30:00 2026
 Date: Mon, 01 Jun 2026 10:30:00 +0000
 From: Alice Example <alice@example.com>
 To: Bob Example <bob@example.com>
+Bcc: Dave Example <dave@example.com>
 Subject: MCPINTEGRATIONNEEDLE message with attachment
 Message-ID: <needle-0002@example.com>
 MIME-Version: 1.0

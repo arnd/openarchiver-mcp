@@ -41,6 +41,8 @@ export function describeSearchFilters(params: SearchParams): string {
   list("not from", params.notFrom);
   list("to", params.to);
   list("not to", params.notTo);
+  list("cc", params.cc);
+  list("bcc", params.bcc);
   list("mailbox", params.mailboxes);
   if (params.dateFrom || params.dateTo) {
     parts.push(`date ${params.dateFrom ?? "…"} – ${params.dateTo ?? "…"}`);
@@ -58,12 +60,28 @@ export function formatSearchResults(data: SearchResponse): string {
   const limit = data.limit || hits.length || 1;
   const offset = ((data.page || 1) - 1) * limit;
 
+  const fallback = data.ccBccFallback;
+  if (fallback) {
+    // The server ignored cc/bcc (OpenArchiver < 0.7.0); its total and page count describe the
+    // broader To/Cc/Bcc search, so say what this page actually is instead of "x of total".
+    const note =
+      `Note: this OpenArchiver version (< 0.7.0) cannot filter by cc/bcc itself, so the filter was ` +
+      `applied to this page only: ${fallback.kept} of ${fallback.pageHits} hit(s) on page ` +
+      `${data.page}/${data.totalPages} match (the server matched ${data.total} by To/Cc/Bcc).` +
+      (data.page < data.totalPages ? ` Request page ${data.page + 1} for more.` : "");
+    if (hits.length === 0) return `No results on this page.\n${note}`;
+    return `${note}\n\n${formatHits(hits, offset)}`;
+  }
+
   if (hits.length === 0) {
     return `No results (total ${data.total ?? 0}).`;
   }
 
   const header = `Results ${offset + 1}–${offset + hits.length} of ${data.total} (page ${data.page}/${data.totalPages}):`;
+  return `${header}\n\n${formatHits(hits, offset)}`;
+}
 
+function formatHits(hits: SearchResponse["hits"], offset: number): string {
   const blocks = hits.map((hit, index) => {
     const attachments = (hit.attachments ?? [])
       .map((a) => a.filename)
@@ -74,6 +92,7 @@ export function formatSearchResults(data: SearchResponse): string {
       `   from: ${hit.from || "?"}  →  ${(hit.to ?? []).join(", ") || "?"}`,
       `   date: ${formatDate(hit.timestamp)}`,
     ];
+    if (hit.cc?.length) lines.splice(3, 0, `   cc: ${hit.cc.join(", ")}`);
     if (attachments.length > 0) {
       lines.push(`   attachments: ${attachments.join(", ")}`);
     }
@@ -84,7 +103,7 @@ export function formatSearchResults(data: SearchResponse): string {
     return lines.join("\n");
   });
 
-  return `${header}\n\n${blocks.join("\n\n")}`;
+  return blocks.join("\n\n");
 }
 
 /** Render a single email's metadata, attachment list, and body. */
@@ -104,6 +123,7 @@ export function formatEmail(detail: EmailDetail, body: string): string {
     `From: ${from}`,
     `To: ${to}`,
     `Date: ${formatDate(detail.sentAt)}`,
+    ...(detail.archivedAt ? [`Archived: ${formatDate(detail.archivedAt)}`] : []),
     `Folder: ${detail.path || "?"}    Tags: ${tags}`,
     `Message-ID: ${detail.messageIdHeader || "?"}`,
     `Size: ${formatBytes(detail.sizeBytes)}`,
