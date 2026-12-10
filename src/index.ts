@@ -16,6 +16,7 @@ import {
   formatEmail,
   formatIntegrityResults,
   formatSearchResults,
+  formatSuggestions,
   safeAttachmentFilename,
   stripHtml,
 } from "./format.js";
@@ -46,7 +47,7 @@ Environment:
   OPENARCHIVER_MAX_RESPONSE_BYTES
                           optional  max size of one API response in bytes (default 268435456 = 256 MiB)
 
-Tools: search_archive, get_email, check_integrity, get_attachment (all read-only).
+Tools: search_archive, suggest_archive_values, get_email, check_integrity, get_attachment (all read-only).
 Docs: https://github.com/arnd/openarchiver-mcp`;
 
 type ToolResult = {
@@ -114,7 +115,7 @@ async function main(): Promise<void> {
         "'search:archive' and 'read:archive' permissions). Optional: OPENARCHIVER_TIMEOUT_MS " +
         "(request timeout in ms, default 30000) and OPENARCHIVER_MAX_RESPONSE_BYTES (max size of one " +
         "API response, default 256 MiB). Typical workflow: search_archive to find emails " +
-        "(returns ids) → get_email to read one by id (lists attachments with a storagePath) → " +
+        "(returns ids; suggest_archive_values finds exact sender/mailbox addresses for its filters) → get_email to read one by id (lists attachments with a storagePath) → " +
         "get_attachment to download an attachment. check_integrity re-verifies an archived email's " +
         "SHA-256 hashes on demand. An authentication error or a '… is not set' error " +
         "means these environment variables are missing or invalid in the client configuration.",
@@ -208,6 +209,37 @@ async function main(): Promise<void> {
         const data = await getClient().search(args);
         const filters = describeSearchFilters(args);
         return text((filters ? `Filters: ${filters}\n` : "") + formatSearchResults(data));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "suggest_archive_values",
+    {
+      title: "Suggest sender or mailbox addresses",
+      description:
+        "Look up the exact addresses the archive knows, to use as search_archive filters: up to 10 " +
+        "sender addresses (field 'from') or archived mailbox accounts (field 'mailboxes') that match " +
+        "a partial name or address, most frequent first. An empty query lists the most common ones. " +
+        "Use it when only part of a name or address is known, before filtering by it. Needs " +
+        "OpenArchiver 0.5.2+.",
+      inputSchema: {
+        field: z
+          .enum(["from", "mailboxes"])
+          .describe("'from' = sender addresses, 'mailboxes' = the accounts emails were archived from."),
+        query: z
+          .string()
+          .max(200)
+          .optional()
+          .describe("Part of a name or address, e.g. 'alice' or 'telekom'. Omit for the most common values."),
+      },
+    },
+    async ({ field, query }) => {
+      try {
+        const values = await getClient().suggestValues(field, query ?? "");
+        return text(formatSuggestions(field, query ?? "", values));
       } catch (err) {
         return errorResult(err);
       }

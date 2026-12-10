@@ -3,7 +3,7 @@
 // compose, bootstrap it (auto-create admin -> login -> API key -> mbox ingestion
 // source), wait for the import + search index to populate, then drive the *built*
 // MCP server (dist/index.js) over stdio against that instance and assert that
-// search_archive, get_email, check_integrity and get_attachment all work against the real REST API.
+// search_archive, suggest_archive_values, get_email, check_integrity and get_attachment all work against the real REST API.
 //
 // Requires Docker + `docker compose` v2. Creates and (in `finally`) destroys the
 // stack with `down -v`, so each run starts from zero users — which lets
@@ -225,6 +225,18 @@ async function runMcpAssertions(apiKey) {
     assert.match(bccDave, /message with attachment/);
     const fallback = /cannot filter by cc\/bcc itself/.test(ccCarol);
     console.log(`  search_archive cc/bcc ok (${fallback ? "client-side fallback, OpenArchiver < 0.7.0" : "server-side"})`);
+
+    // 1b''. suggest_archive_values finds the exact sender address from part of the name.
+    const suggested = toolText(
+      await client.callTool({ name: "suggest_archive_values", arguments: { field: "from", query: "alice" } }),
+    );
+    assert.match(suggested, /^- alice@example\.com$/m, `suggest_archive_values(from, alice):\n${suggested}`);
+    assert.doesNotMatch(suggested, /bob@example\.net/, `suggestions not narrowed by the query:\n${suggested}`);
+    const common = toolText(
+      await client.callTool({ name: "suggest_archive_values", arguments: { field: "from" } }),
+    );
+    assert.match(common, /^- bob@example\.net$/m, `most common senders:\n${common}`);
+    console.log("  suggest_archive_values ok (query narrows, empty query lists the common senders)");
 
     // 1c. get_email lists the thread: Bob's reply (In-Reply-To the first mail) shares its thread.
     //     References only, the open email marked, and the subject elided where it is just "Re:".

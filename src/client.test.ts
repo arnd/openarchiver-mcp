@@ -457,3 +457,38 @@ describe("cc/bcc filters", () => {
     assert.equal(recorded.length, 2, "probed again after the failure");
   });
 });
+
+describe("OpenArchiverClient.suggestValues", () => {
+  it("asks /search/facets for the field and the trimmed query", async () => {
+    const recorded: Recorded[] = [];
+    const client = new OpenArchiverClient(
+      "https://host/api/v1",
+      "k",
+      stubFetch(jsonResponse({ values: ["alice@example.com"] }), recorded),
+    );
+    assert.deepEqual(await client.suggestValues("from", "  ali "), ["alice@example.com"]);
+    const url = new URL(recorded[0].url);
+    assert.equal(url.pathname, "/api/v1/search/facets");
+    assert.equal(url.searchParams.get("field"), "from");
+    assert.equal(url.searchParams.get("query"), "ali");
+  });
+
+  it("leaves out an empty query", async () => {
+    const recorded: Recorded[] = [];
+    const client = new OpenArchiverClient("https://host/api/v1", "k", stubFetch(jsonResponse({ values: [] }), recorded));
+    await client.suggestValues("mailboxes");
+    assert.equal(new URL(recorded[0].url).search, "?field=mailboxes");
+  });
+
+  it("rejects a response that is not a list of strings", async () => {
+    for (const body of [{}, { values: "x" }, { values: [1] }]) {
+      const client = new OpenArchiverClient("https://host/api/v1", "k", stubFetch(jsonResponse(body)));
+      await assert.rejects(client.suggestValues("from", "x"), /facets endpoint/);
+    }
+  });
+
+  it("explains a 404 as a missing endpoint on old versions", async () => {
+    const client = new OpenArchiverClient("https://host/api/v1", "k", stubFetch(jsonResponse({}, 404)));
+    await assert.rejects(client.suggestValues("from"), /needs 0\.5\.2\+/);
+  });
+});

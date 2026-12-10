@@ -68,6 +68,9 @@ export function buildSearchQuery(params: SearchParams): URLSearchParams {
   return query;
 }
 
+/** Filter fields `/search/facets` can suggest values for. `mailboxes` = the archived account. */
+export type SuggestField = "from" | "mailboxes";
+
 export interface SearchAttachment {
   filename?: string;
   content?: string;
@@ -335,6 +338,27 @@ export class OpenArchiverClient {
     // A failed probe (network, auth) must not be cached: the next search should try again.
     this.ccBccProbe.catch(() => (this.ccBccProbe = undefined));
     return this.ccBccProbe;
+  }
+
+  /**
+   * Suggest values for a search filter from `/search/facets` (OpenArchiver 0.5.2+): up to 10
+   * distinct values of the field among emails whose value matches `query`, most frequent first,
+   * scoped to what the API key may search. An empty query gives the most common values overall.
+   */
+  async suggestValues(field: SuggestField, query = ""): Promise<string[]> {
+    const params = new URLSearchParams({ field });
+    if (query.trim()) params.set("query", query.trim());
+    const res = await this.request(
+      `/search/facets?${params.toString()}`,
+      "Not found (404). This OpenArchiver version has no value suggestions (/search/facets needs 0.5.2+).",
+    );
+    const data = (await this.json(res)) as { values?: unknown };
+    if (!Array.isArray(data?.values) || data.values.some((v) => typeof v !== "string")) {
+      throw new OpenArchiverError(
+        "Unexpected response from the OpenArchiver facets endpoint (expected a list of values).",
+      );
+    }
+    return data.values as string[];
   }
 
   async getEmail(id: string): Promise<EmailDetail> {
