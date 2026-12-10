@@ -255,6 +255,16 @@ async function runMcpAssertions(apiKey) {
     // 2. get_email returns metadata + body for that id.
     const email = toolText(await client.callTool({ name: "get_email", arguments: { id } }));
     assert.match(email, new RegExp(NEEDLE), "get_email output did not contain the needle");
+    assert.doesNotMatch(email, /--- Headers ---/, "get_email showed headers without includeHeaders");
+    const withHeaders = toolText(
+      await client.callTool({ name: "get_email", arguments: { id, includeHeaders: true } }),
+    );
+    assert.match(
+      withHeaders,
+      /--- Headers ---\n[\s\S]*^Message-ID: <needle-000\d@example\.(com|net)>$[\s\S]*--- Body ---/m,
+      `get_email(includeHeaders) did not show the original headers:\n${withHeaders}`,
+    );
+    console.log("  get_email includeHeaders ok (original header block before the body)");
     assert.match(email, /^Archived: \d{4}-\d{2}-\d{2}T/m, `get_email did not show the archive time:\n${email}`);
 
     // 3. check_integrity re-hashes that email in storage and must report a clean bill.
