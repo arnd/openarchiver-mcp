@@ -81,6 +81,22 @@ describe("formatSearchResults", () => {
     const out = formatSearchResults({ ...data, hits: [], total: 0 });
     assert.match(out, /No results/);
   });
+
+  it("shows cc recipients when the hit has any", () => {
+    const out = formatSearchResults({ ...data, hits: [{ ...data.hits[0], cc: ["carol@example.com"] }] });
+    assert.match(out, /from: invoicing@aws\.com {2}→ {2}me@example\.com\n {3}cc: carol@example\.com\n {3}date:/);
+    assert.doesNotMatch(formatSearchResults(data), /cc:/);
+  });
+
+  it("explains a page filtered by the client instead of claiming the server total", () => {
+    const out = formatSearchResults({ ...data, ccBccFallback: { pageHits: 10, kept: 1 } });
+    assert.match(out, /^Note: this OpenArchiver version \(< 0\.7\.0\) cannot filter by cc\/bcc/);
+    assert.match(out, /1 of 10 hit\(s\) on page 1\/100 match \(the server matched 1000 by To\/Cc\/Bcc\)\. Request page 2 for more\./);
+    assert.doesNotMatch(out, /^Results /m);
+    assert.match(out, /id: abc-123/);
+    const none = formatSearchResults({ ...data, hits: [], page: 100, ccBccFallback: { pageHits: 10, kept: 0 } });
+    assert.match(none, /^No results on this page\.\nNote: .*0 of 10 .*To\/Cc\/Bcc\)\.$/);
+  });
 });
 
 describe("formatEmail", () => {
@@ -112,6 +128,12 @@ describe("formatEmail", () => {
     assert.match(out, /From: AWS <invoicing@aws.com>/);
     assert.match(out, /storagePath: open-archiver\/x\/attachments\/invoice\.pdf/);
     assert.match(out, /--- Body ---\nHello world/);
+  });
+
+  it("shows the archive time only when the API sends it", () => {
+    assert.doesNotMatch(formatEmail(detail, ""), /Archived:/);
+    const out = formatEmail({ ...detail, archivedAt: "2026-12-01T08:00:00.000Z" }, "");
+    assert.match(out, /Date: 2026-05-02T00:15:29\.000Z\nArchived: 2026-12-01T08:00:00\.000Z\n/);
   });
 
   it("handles a missing body", () => {
@@ -230,11 +252,12 @@ describe("describeSearchFilters", () => {
     assert.equal(
       describeSearchFilters({
         from: ["*@telekom.de", "a@b.c"],
+        cc: ["carol@example.com"],
         dateFrom: "2025-01-01",
         hasAttachments: true,
         sort: "date_asc",
       }),
-      "from *@telekom.de | a@b.c; date 2025-01-01 – …; with attachments; sorted date_asc",
+      "from *@telekom.de | a@b.c; cc carol@example.com; date 2025-01-01 – …; with attachments; sorted date_asc",
     );
   });
 });

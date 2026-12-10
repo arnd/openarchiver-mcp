@@ -4,6 +4,7 @@ import {
   buildSearchQuery,
   encodeEmailId,
   hasSearchFilters,
+  matchesCcBcc,
   OpenArchiverClient,
   OpenArchiverError,
   parseContentDispositionFilename,
@@ -315,6 +316,8 @@ describe("search filters", () => {
       notFrom: ["noreply@*"],
       to: ["me@example.com"],
       notTo: ["list@example.com"],
+      cc: ["carol@example.com", "dave@example.com"],
+      bcc: ["eve@example.com"],
       mailboxes: ["me@example.com"],
       dateFrom: "2025-01-01",
       dateTo: "2025-12-31",
@@ -327,6 +330,8 @@ describe("search filters", () => {
     assert.equal(q.get("notFrom"), "noreply@*");
     assert.equal(q.get("to"), "me@example.com");
     assert.equal(q.get("notTo"), "list@example.com");
+    assert.equal(q.get("cc"), "carol@example.com,dave@example.com");
+    assert.equal(q.get("bcc"), "eve@example.com");
     assert.equal(q.get("mailboxes"), "me@example.com");
     assert.equal(q.get("dateFrom"), "2025-01-01");
     assert.equal(q.get("dateTo"), "2025-12-31");
@@ -346,6 +351,8 @@ describe("search filters", () => {
     assert.equal(hasSearchFilters({ from: ["a@b.c"] }), true);
     assert.equal(hasSearchFilters({ dateTo: "2025-01-01" }), true);
     assert.equal(hasSearchFilters({ hasAttachments: false }), true);
+    assert.equal(hasSearchFilters({ cc: ["a@b.c"] }), true);
+    assert.equal(hasSearchFilters({ bcc: ["a@b.c"] }), true);
   });
 
   it("allows a filter-only search without keywords", async () => {
@@ -363,5 +370,90 @@ describe("search filters", () => {
     const client = new OpenArchiverClient("https://host/api/v1", "k", stubFetch(jsonResponse({}), recorded));
     await assert.rejects(client.search({ sort: "date_asc" }), /Provide keywords, or at least one filter/);
     assert.equal(recorded.length, 0);
+  });
+});
+
+describe("cc/bcc filters", () => {
+  const hit = (id: string, cc: string[] = [], bcc: string[] = []) => ({ id, cc, bcc });
+  const page = (hits: ReturnType<typeof hit>[]) => ({
+    hits,
+    total: 40,
+    page: 1,
+    limit: 10,
+    totalPages: 4,
+    processingTimeMs: 1,
+  });
+
+  /** fetch stub that answers the cc probe with `probeStatus` and every search with `searchBody`. */
+  function routedFetch(probeStatus: number, searchBody: unknown, recorded: Recorded[]): typeof fetch {
+    return (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      recorded.push({ url: url.toString(), headers: {} });
+      if (url.searchParams.get("cc") === "*") {
+        return jsonResponse({ message: "probe" }, probeStatus);
+      }
+      return jsonResponse(searchBody);
+    }) as typeof fetch;
+  }
+
+  it("matches cc and bcc exactly, case-insensitively, each in its own field", () => {
+    const h = hit("1", ["Carol@Example.com"], ["eve@example.com"]);
+    assert.equal(matchesCcBcc(h, { cc: ["carol@example.com"] }), true);
+    assert.equal(matchesCcBcc(h, { cc: ["eve@example.com"] }), false);
+    assert.equal(matchesCcBcc(h, { cc: ["x@y.z", "carol@example.com"], bcc: ["eve@example.com"] }), true);
+    assert.equal(matchesCcBcc(h, { bcc: ["carol@example.com"] }), false);
+    assert.equal(matchesCcBcc({ id: "2" }, { cc: ["carol@example.com"] }), false);
+    assert.equal(matchesCcBcc({ id: "2" }, {}), true);
+  });
+
+  it("sends cc/bcc to a 0.7.0+ server and probes only once", async () => {
+    const recorded: Recorded[] = [];
+    const body = page([hit("1", ["carol@example.com"])]);
+    const client = new OpenArchiverClient("https://host/api/v1", "k", routedFetch(400, body, recorded));
+    const first = await client.search({ keywords: "x", cc: ["carol@example.com"] });
+    await client.search({ bcc: ["eve@example.com"] });
+    assert.equal(recorded.length, 3, "one probe plus two searches");
+    const search = new URL(recorded[1].url);
+    assert.equal(search.searchParams.get("cc"), "carol@example.com");
+    assert.equal(search.searchParams.has("to"), false);
+    assert.equal(new URL(recorded[2].url).searchParams.get("bcc"), "eve@example.com");
+    assert.equal(first.ccBccFallback, undefined);
+    assert.equal(first.total, 40);
+  });
+
+  it("does not probe when no cc/bcc filter is set", async () => {
+    const recorded: Recorded[] = [];
+    const client = new OpenArchiverClient("https://host/api/v1", "k", routedFetch(400, page([]), recorded));
+    await client.search({ keywords: "x", to: ["bob@example.com"] });
+    assert.equal(recorded.length, 1);
+  });
+
+  it("falls back on an older server: narrows by `to`, filters the page itself", async () => {
+    const recorded: Recorded[] = [];
+    const body = page([hit("1", ["carol@example.com"]), hit("2", [], ["carol@example.com"]), hit("3")]);
+    const client = new OpenArchiverClient("https://host/api/v1", "k", routedFetch(200, body, recorded));
+    const result = await client.search({ keywords: "x", cc: ["carol@example.com"] });
+    const search = new URL(recorded[1].url);
+    assert.equal(search.searchParams.has("cc"), false, "cc is not sent to a server that ignores it");
+    assert.equal(search.searchParams.get("to"), "carol@example.com");
+    assert.deepEqual(result.hits.map((h) => h.id), ["1"]);
+    assert.deepEqual(result.ccBccFallback, { pageHits: 3, kept: 1 });
+  });
+
+  it("keeps the caller's own `to` filter in the fallback", async () => {
+    const recorded: Recorded[] = [];
+    const client = new OpenArchiverClient("https://host/api/v1", "k", routedFetch(200, page([]), recorded));
+    await client.search({ to: ["bob@example.com"], cc: ["carol@example.com"], bcc: ["eve@example.com"] });
+    const search = new URL(recorded[1].url);
+    assert.equal(search.searchParams.get("to"), "bob@example.com");
+    assert.equal(search.searchParams.has("bcc"), false);
+  });
+
+  it("does not cache a failed probe", async () => {
+    const recorded: Recorded[] = [];
+    const client = new OpenArchiverClient("https://host/api/v1", "k", routedFetch(503, page([]), recorded));
+    await assert.rejects(client.search({ cc: ["carol@example.com"] }), /\(503\)/);
+    await assert.rejects(client.search({ cc: ["carol@example.com"] }), /\(503\)/);
+    assert.equal(recorded.length, 2, "probed again after the failure");
   });
 });

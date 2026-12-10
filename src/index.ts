@@ -135,6 +135,13 @@ async function main(): Promise<void> {
         `${what} Several values are OR-combined. Each entry is an exact address or a pattern: ` +
           "'*@example.com' (anyone at that domain) or 'alice@*' (that name at any domain).",
       );
+  const exactAddressList = (what: string) =>
+    z
+      .array(address.refine((v) => !v.includes("*"), "exact addresses only, no '*' patterns"))
+      .min(1)
+      .max(20)
+      .optional()
+      .describe(`${what} Several values are OR-combined. Exact addresses only (no '*' patterns).`);
   const day = z
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/, "use yyyy-mm-dd");
@@ -145,12 +152,14 @@ async function main(): Promise<void> {
       title: "Search the email archive",
       description:
         "Search archived emails — full text over subject, body and extracted attachment text, " +
-        "optionally narrowed by structured filters (sender, recipient, mailbox, date range, attachments). " +
+        "optionally narrowed by structured filters (sender, recipient, cc/bcc, mailbox, date range, attachments). " +
         "Filters are AND-combined with each other and with the keywords; keywords may be omitted when a " +
         "filter is set, to browse e.g. all mail from one sender in a date range. Prefer filters over " +
         "putting addresses or dates into keywords. Returns compact hits, each with an `id`; use " +
         "`get_email` with that id to read the full message. Filters, searchIn and sort need " +
-        "OpenArchiver 0.5.2+ (older versions ignore them).",
+        "OpenArchiver 0.5.2+ (older versions ignore them). cc/bcc are filtered by the server from " +
+        "OpenArchiver 0.7.0; on older versions they are applied to each returned page instead (the " +
+        "output then says so, and a page may hold fewer hits than `limit`).",
       inputSchema: {
         keywords: z
           .string()
@@ -160,6 +169,11 @@ async function main(): Promise<void> {
         notFrom: addressList("Exclude emails from these senders."),
         to: addressList("Only emails to these recipients (matches To, Cc or Bcc)."),
         notTo: addressList("Exclude emails to these recipients (To, Cc and Bcc)."),
+        cc: exactAddressList(
+          "Only emails with one of these addresses in Cc (only that field, unlike `to`), e.g. to find " +
+            "where someone was only copied.",
+        ),
+        bcc: exactAddressList("Only emails with one of these addresses in Bcc (only that field)."),
         mailboxes: addressList("Only emails archived from these mailbox accounts."),
         dateFrom: day.optional().describe("Sent on or after this day (UTC, yyyy-mm-dd, inclusive)."),
         dateTo: day.optional().describe("Sent on or before this day (UTC, yyyy-mm-dd, inclusive)."),
@@ -205,7 +219,7 @@ async function main(): Promise<void> {
     {
       title: "Read a full archived email",
       description:
-        "Fetch a single archived email by id: metadata, full body text, the list of attachments " +
+        "Fetch a single archived email by id: metadata (incl. sent and archived time), full body text, the list of attachments " +
         "(each with a `storagePath` you can pass to `get_attachment`), and — if it belongs to a " +
         "conversation — a compact thread overview (date, sender and id of each message, the open one " +
         "marked; subjects only where they differ). Open another thread message by passing its id to get_email.",
