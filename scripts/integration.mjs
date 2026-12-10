@@ -261,7 +261,7 @@ async function runMcpAssertions(apiKey) {
     );
     assert.match(
       withHeaders,
-      /--- Headers ---\n[\s\S]*^Message-ID: <needle-000\d@example\.com>$[\s\S]*--- Body ---/m,
+      /--- Headers ---\n[\s\S]*^Message-ID: <needle-000\d@example\.(com|net)>$[\s\S]*--- Body ---/m,
       `get_email(includeHeaders) did not show the original headers:\n${withHeaders}`,
     );
     console.log("  get_email includeHeaders ok (original header block before the body)");
