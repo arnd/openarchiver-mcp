@@ -16,6 +16,8 @@ import {
   formatEmail,
   formatHeaderLines,
   formatIntegrityResults,
+  parsedAddresses,
+  splitRecipients,
   formatSearchResults,
   formatSuggestions,
   safeAttachmentFilename,
@@ -257,7 +259,8 @@ async function main(): Promise<void> {
         "conversation — a compact thread overview (date, sender and id of each message, the open one " +
         "marked; subjects only where they differ). Open another thread message by passing its id to get_email. " +
         "With includeHeaders, also the original header block (Received chain, Authentication-Results, " +
-        "DKIM/ARC signatures, List-*, …) for questions about delivery path, spoofing or mailing lists.",
+        "DKIM/ARC signatures, List-*, …) for questions about delivery path, spoofing or mailing lists. " +
+        "Long opaque header values (spam-filter state, signature payloads) are shortened unless fullHeaders is set.",
       inputSchema: {
         id: z.string().min(1).describe("The archived email id, as returned by search_archive."),
         includeHeaders: z
@@ -267,13 +270,22 @@ async function main(): Promise<void> {
             "Also return the original message headers, in their original order (default false; " +
               "they can be long, so only ask when needed).",
           ),
+        fullHeaders: z
+          .boolean()
+          .optional()
+          .describe(
+            "With includeHeaders: do not shorten long header values (default false). Received, " +
+              "Authentication-Results, addressing, threading and List-* headers and every signature tag " +
+              "are kept in full either way; only opaque base64 payloads are shortened.",
+          ),
       },
     },
-    async ({ id, includeHeaders }) => {
+    async ({ id, includeHeaders, fullHeaders }) => {
       try {
         const detail = await getClient().getEmail(id);
         let body = "";
         let headers = includeHeaders ? "" : undefined;
+        let recipients;
         if (detail.raw?.data?.length) {
           const parsed = await simpleParser(Buffer.from(detail.raw.data));
           if (parsed.text) {
@@ -281,9 +293,14 @@ async function main(): Promise<void> {
           } else if (parsed.html) {
             body = stripHtml(parsed.html);
           }
-          if (includeHeaders) headers = formatHeaderLines(parsed.headerLines ?? []);
+          if (includeHeaders) headers = formatHeaderLines(parsed.headerLines ?? [], { full: fullHeaders });
+          recipients = splitRecipients(detail.recipients, {
+            to: parsedAddresses(parsed.to),
+            cc: parsedAddresses(parsed.cc),
+            bcc: parsedAddresses(parsed.bcc),
+          });
         }
-        return text(formatEmail(detail, body, headers));
+        return text(formatEmail(detail, body, { headers, recipients }));
       } catch (err) {
         return errorResult(err);
       }

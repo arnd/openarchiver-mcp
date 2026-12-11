@@ -223,8 +223,17 @@ async function runMcpAssertions(apiKey) {
     const bccDave = await searchWith({ keywords: NEEDLE, bcc: ["dave@example.com"] });
     assert.equal(hitCount(bccDave), 1, `bcc filter:\n${bccDave}`);
     assert.match(bccDave, /message with attachment/);
+    // get_email keeps To, Cc and Bcc apart (the API's `recipients` mixes them).
+    const ccMail = toolText(
+      await client.callTool({ name: "get_email", arguments: { id: ccCarol.match(/^\s*id:\s*(\S+)/m)[1] } }),
+    );
+    assert.match(ccMail, /^To: Bob Example <bob@example\.com>\nCc: Carol Example <carol@example\.com>\nDate: /m, `get_email To/Cc:\n${ccMail}`);
+    const bccMail = toolText(
+      await client.callTool({ name: "get_email", arguments: { id: bccDave.match(/^\s*id:\s*(\S+)/m)[1] } }),
+    );
+    assert.match(bccMail, /^To: Bob Example <bob@example\.com>\nBcc: Dave Example <dave@example\.com>\nDate: /m, `get_email To/Bcc:\n${bccMail}`);
     const fallback = /cannot filter by cc\/bcc itself/.test(ccCarol);
-    console.log(`  search_archive cc/bcc ok (${fallback ? "client-side fallback, OpenArchiver < 0.7.0" : "server-side"})`);
+    console.log(`  search_archive cc/bcc ok (${fallback ? "client-side fallback, OpenArchiver < 0.7.0" : "server-side"}; get_email splits To/Cc/Bcc)`);
 
     // 1b''. suggest_archive_values finds the exact sender address from part of the name.
     const suggested = toolText(

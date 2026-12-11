@@ -126,17 +126,87 @@ export function formatSuggestions(field: SuggestField, query: string, values: st
 
 /** Max characters of the header block in get_email (long Received chains, ARC sets, …). */
 export const HEADERS_MAX_CHARS = 20_000;
+/** The same with `fullHeaders`, where no single header is shortened. */
+export const FULL_HEADERS_MAX_CHARS = 100_000;
+/** A header longer than this (whole folded line) is shortened, unless it is exempt. */
+export const HEADER_LONG_CHARS = 500;
+/** How much of a shortened header is kept. */
+export const HEADER_KEEP_CHARS = 200;
+
+/**
+ * Headers that are the point of includeHeaders -- delivery path, authentication verdicts,
+ * addressing and threading -- and are kept in full however long they are.
+ */
+const FULL_HEADERS = new Set([
+  "received",
+  "authentication-results",
+  "arc-authentication-results",
+  "received-spf",
+  "return-path",
+  "delivered-to",
+  "x-original-to",
+  "from",
+  "sender",
+  "reply-to",
+  "to",
+  "cc",
+  "bcc",
+  "subject",
+  "date",
+  "message-id",
+  "in-reply-to",
+  "references",
+]);
+const isFullHeader = (key: string) => FULL_HEADERS.has(key) || key.startsWith("list-");
+
+/** Signature headers: every tag (d=, s=, h=, bh=, t=, …) is kept, only long base64 payloads (b=,
+ * DKIM2's signature in s=) are shortened. They prove nothing in text form, but tags do. */
+const SIGNATURE_HEADERS = new Set(["dkim-signature", "dkim2-signature", "arc-seal", "arc-message-signature"]);
+/** A base64 run, possibly folded over several lines. */
+const BASE64_RUN = /[A-Za-z0-9+/=]+(?:\n[ \t]+[A-Za-z0-9+/=]+)*/g;
+const BASE64_MIN_CHARS = 64;
+const BASE64_KEEP_CHARS = 16;
+
+const truncated = (count: number) => `… [${count} chars truncated]`;
+
+/**
+ * Shorten one header (`line` is the whole folded header, `key` its lower-cased name) for the
+ * context window, without losing what makes it useful; see FULL_HEADERS and SIGNATURE_HEADERS.
+ * Any other header over HEADER_LONG_CHARS (spam-filter state, provider reports, …: mostly opaque
+ * base64) keeps its first HEADER_KEEP_CHARS characters, so its name and kind stay visible.
+ */
+export function shortenHeader(key: string, line: string): string {
+  if (isFullHeader(key)) return line;
+  if (SIGNATURE_HEADERS.has(key)) {
+    return line.replace(BASE64_RUN, (run) => {
+      const chars = run.replace(/\s+/g, "");
+      if (chars.length < BASE64_MIN_CHARS) return run;
+      return chars.slice(0, BASE64_KEEP_CHARS) + truncated(chars.length - BASE64_KEEP_CHARS);
+    });
+  }
+  if (line.length <= HEADER_LONG_CHARS) return line;
+  return line.slice(0, HEADER_KEEP_CHARS).trimEnd() + " " + truncated(line.length - HEADER_KEEP_CHARS);
+}
 
 /**
  * The original header block, one header per entry as it appeared in the message (folded
  * continuation lines kept), in the original order -- so Received chains read top (last hop)
- * to bottom (first hop). Cut at `maxChars` on a header boundary, saying how many were left out.
+ * to bottom (first hop). Long opaque values are shortened (see shortenHeader) unless `full` is
+ * set. The block is cut at `maxChars` on a header boundary, saying how many were left out.
  */
-export function formatHeaderLines(lines: readonly { line: string }[], maxChars = HEADERS_MAX_CHARS): string {
+export function formatHeaderLines(
+  lines: readonly { key?: string; line: string }[],
+  options: { full?: boolean; maxChars?: number } = {},
+): string {
+  const full = options.full ?? false;
+  const maxChars = options.maxChars ?? (full ? FULL_HEADERS_MAX_CHARS : HEADERS_MAX_CHARS);
   const out: string[] = [];
   let used = 0;
-  for (const { line } of lines) {
-    const text = line.replace(/\r\n/g, "\n");
+  let shortened = 0;
+  for (const { key, line } of lines) {
+    const original = line.replace(/\r\n/g, "\n");
+    const text = full ? original : shortenHeader((key ?? original.split(":", 1)[0]).trim().toLowerCase(), original);
+    if (text !== original) shortened++;
     if (used + text.length > maxChars && out.length > 0) {
       out.push(`… ${lines.length - out.length} more header(s) left out (over ${maxChars} characters).`);
       break;
@@ -144,26 +214,90 @@ export function formatHeaderLines(lines: readonly { line: string }[], maxChars =
     out.push(text);
     used += text.length + 1;
   }
+  if (shortened > 0) {
+    out.push(`(${shortened} long header value(s) shortened; fullHeaders: true shows them in full.)`);
+  }
   return out.join("\n");
 }
 
-/** Render a single email's metadata, attachment list, and body. `headers`, when given, is the
- * pre-rendered original header block (see formatHeaderLines), shown before the body. */
-export function formatEmail(detail: EmailDetail, body: string, headers?: string): string {
+export interface Address {
+  name?: string;
+  email?: string;
+}
+
+/** The address lists of a parsed message (mailparser's AddressObject, structurally). */
+interface ParsedAddressObject {
+  value: { name?: string; address?: string; group?: { name?: string; address?: string }[] }[];
+}
+
+/** Flatten a parsed To/Cc/Bcc header (one object, several, or absent) into addresses,
+ * including the members of address groups. */
+export function parsedAddresses(field: ParsedAddressObject | ParsedAddressObject[] | undefined): Address[] {
+  const objects = field === undefined ? [] : Array.isArray(field) ? field : [field];
+  return objects
+    .flatMap((o) => o.value ?? [])
+    .flatMap((v) => (v.group ? v.group : [v]))
+    .filter((v) => v.address)
+    .map((v) => ({ name: v.name || undefined, email: v.address }));
+}
+
+export interface SplitRecipients {
+  to: Address[];
+  cc: Address[];
+  bcc: Address[];
+}
+
+/**
+ * Split recipients into To, Cc and Bcc. The API's `recipients` is To, Cc and Bcc concatenated
+ * without a type, so the fields come from the parsed message headers; a recipient the API knows
+ * but the headers do not name can only be a Bcc (e.g. from journaling or the sender's own copy),
+ * and is listed there rather than dropped.
+ */
+export function splitRecipients(
+  apiRecipients: readonly Address[] | undefined,
+  headers: { to: Address[]; cc: Address[]; bcc: Address[] },
+): SplitRecipients {
+  const key = (a: Address) => (a.email ?? "").trim().toLowerCase();
+  const named = new Set([...headers.to, ...headers.cc, ...headers.bcc].map(key));
+  const extra = (apiRecipients ?? []).filter((r) => r.email && !named.has(key(r)));
+  const seen = new Set<string>();
+  const bcc = [...headers.bcc, ...extra].filter((a) => !seen.has(key(a)) && seen.add(key(a)));
+  return { to: headers.to, cc: headers.cc, bcc };
+}
+
+const addressText = (list: readonly Address[]) =>
+  list
+    .map((r) => (r.name ? `${r.name} <${r.email ?? ""}>` : r.email))
+    .filter(Boolean)
+    .join(", ");
+
+export interface FormatEmailOptions {
+  /** Pre-rendered original header block (see formatHeaderLines), shown before the body. */
+  headers?: string;
+  /** To/Cc/Bcc split from the message headers; without it the API's combined list is shown. */
+  recipients?: SplitRecipients;
+}
+
+/** Render a single email's metadata, attachment list, and body. */
+export function formatEmail(detail: EmailDetail, body: string, options: FormatEmailOptions = {}): string {
+  const { headers, recipients } = options;
   const from = detail.senderName
     ? `${detail.senderName} <${detail.senderEmail ?? ""}>`
     : detail.senderEmail || "?";
-  const to =
-    (detail.recipients ?? [])
-      .map((r) => (r.name ? `${r.name} <${r.email ?? ""}>` : r.email))
-      .filter(Boolean)
-      .join(", ") || "?";
+  // Without the raw message To, Cc and Bcc cannot be told apart, so say so rather than call all To.
+  const recipientLines = recipients
+    ? [
+        `To: ${addressText(recipients.to) || "?"}`,
+        ...(recipients.cc.length ? [`Cc: ${addressText(recipients.cc)}`] : []),
+        ...(recipients.bcc.length ? [`Bcc: ${addressText(recipients.bcc)}`] : []),
+      ]
+    : [`Recipients (To/Cc/Bcc): ${addressText(detail.recipients ?? []) || "?"}`];
   const tags = detail.tags && detail.tags.length > 0 ? detail.tags.join(", ") : "—";
 
   const lines = [
     `Subject: ${detail.subject || "(no subject)"}`,
     `From: ${from}`,
-    `To: ${to}`,
+    ...recipientLines,
     `Date: ${formatDate(detail.sentAt)}`,
     ...(detail.archivedAt ? [`Archived: ${formatDate(detail.archivedAt)}`] : []),
     `Folder: ${detail.path || "?"}    Tags: ${tags}`,

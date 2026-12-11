@@ -8,6 +8,10 @@ import {
   formatBytes,
   formatEmail,
   formatHeaderLines,
+  HEADER_KEEP_CHARS,
+  parsedAddresses,
+  shortenHeader,
+  splitRecipients,
   formatIntegrityResults,
   formatSearchResults,
   formatSuggestions,
@@ -140,9 +144,29 @@ describe("formatEmail", () => {
 
   it("puts the header block before the body only when asked", () => {
     assert.doesNotMatch(formatEmail(detail, "Hi"), /--- Headers ---/);
-    const out = formatEmail(detail, "Hi", "Received: from a\nX-Spam: no");
+    const out = formatEmail(detail, "Hi", { headers: "Received: from a\nX-Spam: no" });
     assert.match(out, /\n--- Headers ---\nReceived: from a\nX-Spam: no\n\n--- Body ---\nHi$/);
-    assert.match(formatEmail(detail, "Hi", ""), /--- Headers ---\n\(raw message not available\)/);
+    assert.match(formatEmail(detail, "Hi", { headers: "" }), /--- Headers ---\n\(raw message not available\)/);
+  });
+
+  it("shows To, Cc and Bcc on separate lines, leaving out empty Cc/Bcc", () => {
+    const out = formatEmail(detail, "", {
+      recipients: {
+        to: [{ name: "Bob", email: "bob@example.com" }, { email: "carol@example.com" }],
+        cc: [{ name: "Dave", email: "dave@example.com" }],
+        bcc: [],
+      },
+    });
+    assert.match(out, /^From: .*\nTo: Bob <bob@example\.com>, carol@example\.com\nCc: Dave <dave@example\.com>\nDate: /m);
+    assert.doesNotMatch(out, /^Bcc:/m);
+    const withBcc = formatEmail(detail, "", { recipients: { to: [], cc: [], bcc: [{ email: "eve@example.com" }] } });
+    assert.match(withBcc, /^To: \?\nBcc: eve@example\.com\n/m);
+  });
+
+  it("does not call the API's combined recipient list To when it cannot be split", () => {
+    const out = formatEmail(detail, "");
+    assert.match(out, /^Recipients \(To\/Cc\/Bcc\): me@example\.com$/m);
+    assert.doesNotMatch(out, /^To:/m);
   });
 
   it("handles a missing body", () => {
@@ -381,12 +405,120 @@ describe("formatHeaderLines", () => {
 
   it("cuts on a header boundary and counts what was left out", () => {
     const lines = Array.from({ length: 5 }, (_, i) => ({ line: `X-H${i}: ${"v".repeat(40)}` }));
-    const out = formatHeaderLines(lines, 100);
+    const out = formatHeaderLines(lines, { maxChars: 100 });
     assert.equal(out.split("\n").length, 3);
     assert.match(out, /^X-H0: v+\nX-H1: v+\n… 3 more header\(s\) left out \(over 100 characters\)\.$/);
   });
 
   it("always shows at least the first header, however long", () => {
-    assert.equal(formatHeaderLines([{ line: "X-Long: " + "v".repeat(50) }], 10), "X-Long: " + "v".repeat(50));
+    assert.equal(formatHeaderLines([{ line: "X-Long: " + "v".repeat(50) }], { maxChars: 10 }), "X-Long: " + "v".repeat(50));
+  });
+});
+
+describe("splitRecipients", () => {
+  const headers = {
+    to: [{ name: "Bob", email: "bob@example.com" }],
+    cc: [{ email: "carol@example.com" }],
+    bcc: [],
+  };
+
+  it("takes To and Cc from the headers", () => {
+    const api = [{ email: "bob@example.com" }, { email: "carol@example.com" }];
+    assert.deepEqual(splitRecipients(api, headers), headers);
+  });
+
+  it("lists recipients only the API knows as Bcc, compared case-insensitively and without duplicates", () => {
+    const api = [
+      { email: "BOB@example.com" },
+      { email: "carol@example.com" },
+      { name: "Eve", email: "eve@example.com" },
+      { email: "Eve@Example.com" },
+    ];
+    const split = splitRecipients(api, { ...headers, bcc: [{ email: "dave@example.com" }] });
+    assert.deepEqual(split.bcc, [{ email: "dave@example.com" }, { name: "Eve", email: "eve@example.com" }]);
+    assert.deepEqual(split.to, headers.to);
+  });
+});
+
+describe("parsedAddresses", () => {
+  it("flattens several header objects and address groups", () => {
+    assert.deepEqual(
+      parsedAddresses([
+        { value: [{ name: "Bob", address: "bob@example.com" }] },
+        { value: [{ name: "team", group: [{ name: "", address: "a@x.org" }, { address: "b@x.org" }] }] },
+      ]),
+      [{ name: "Bob", email: "bob@example.com" }, { name: undefined, email: "a@x.org" }, { name: undefined, email: "b@x.org" }],
+    );
+    assert.deepEqual(parsedAddresses(undefined), []);
+    assert.deepEqual(parsedAddresses({ value: [{ name: "no address" }] }), []);
+  });
+});
+
+describe("shortenHeader", () => {
+  const b64 = (n: number) => "QUJD".repeat(Math.ceil(n / 4)).slice(0, n);
+
+  it("cuts a long opaque header to its start and says how much is gone", () => {
+    const line = `X-KAS-Sym: v3:${b64(1386)}`;
+    const out = shortenHeader("x-kas-sym", line);
+    assert.equal(out, `${line.slice(0, HEADER_KEEP_CHARS)} … [${line.length - HEADER_KEEP_CHARS} chars truncated]`);
+    assert.equal(shortenHeader("x-short", "X-Short: " + b64(400)), "X-Short: " + b64(400));
+  });
+
+  it("keeps delivery, authentication, addressing, threading and List-* headers in full", () => {
+    for (const [key, name] of [
+      ["received", "Received"],
+      ["authentication-results", "Authentication-Results"],
+      ["arc-authentication-results", "ARC-Authentication-Results"],
+      ["references", "References"],
+      ["to", "To"],
+      ["list-unsubscribe", "List-Unsubscribe"],
+    ]) {
+      const line = `${name}: ${"x ".repeat(600)}`;
+      assert.equal(shortenHeader(key, line), line, name);
+    }
+  });
+
+  it("keeps every DKIM tag but shortens the b= payload, also when folded", () => {
+    const sig = b64(90);
+    const line =
+      "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=gmx.de;\n\ts=s31663417; t=1794589537;\n" +
+      "\tbh=qOh4Gn7QEhlzXmoK/8TNJSR7/fcG4EehcHbkCHb09EQ=;\n" +
+      "\th=X-UI-Sender-Class:MIME-Version:Message-ID:From:To:Cc:Subject;\n" +
+      `\tb=${sig.slice(0, 40)}\n\t ${sig.slice(40)}`;
+    const out = shortenHeader("dkim-signature", line);
+    assert.equal(
+      out,
+      "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=gmx.de;\n\ts=s31663417; t=1794589537;\n" +
+        "\tbh=qOh4Gn7QEhlzXmoK/8TNJSR7/fcG4EehcHbkCHb09EQ=;\n" +
+        "\th=X-UI-Sender-Class:MIME-Version:Message-ID:From:To:Cc:Subject;\n" +
+        `\tb=${sig.slice(0, 14)}… [${92 - 16} chars truncated]`,
+    );
+  });
+
+  it("shortens the signature inside DKIM2's s= tag but keeps selector and algorithm", () => {
+    const line = `DKIM2-Signature:  i=1; m=1; d=gmx.de;\n s=s31663417:rsa-sha256:${b64(70)}\n   ${b64(270)};`;
+    const out = shortenHeader("dkim2-signature", line);
+    assert.match(out, /^DKIM2-Signature: {2}i=1; m=1; d=gmx\.de;\n s=s31663417:rsa-sha256:QUJDQUJDQUJDQUJD… \[324 chars truncated\];$/);
+  });
+});
+
+describe("formatHeaderLines shortening", () => {
+  const lines = [
+    { key: "received", line: "Received: from mx by mx2" },
+    { key: "ui-outboundreport", line: "UI-OutboundReport: notjunk:1;" + "A".repeat(700) },
+  ];
+
+  it("shortens long values, names how many, and points to fullHeaders", () => {
+    const out = formatHeaderLines(lines);
+    assert.match(out, /^Received: from mx by mx2\nUI-OutboundReport: notjunk:1;A+ … \[529 chars truncated\]\n/);
+    assert.match(out, /\n\(1 long header value\(s\) shortened; fullHeaders: true shows them in full\.\)$/);
+  });
+
+  it("leaves every header untouched with full", () => {
+    assert.equal(formatHeaderLines(lines, { full: true }), lines.map((l) => l.line).join("\n"));
+  });
+
+  it("falls back to the name in the line when no key is given", () => {
+    assert.match(formatHeaderLines([{ line: "X-Big: " + "A".repeat(600) }]), /\[407 chars truncated\]/);
   });
 });
