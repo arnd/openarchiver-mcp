@@ -119,6 +119,15 @@ export interface EmailAttachment {
   mimeType?: string;
   sizeBytes?: number;
   storagePath?: string;
+  /** SHA-256 of the attachment content as stored by OpenArchiver. Not sent by the API up to at
+   * least 0.7.0 (it is only in the database); read when a future version includes it. */
+  contentHashSha256?: string | null;
+}
+
+/** The attachment's SHA-256 as lower-case hex, when the API sent a well-formed one. */
+export function attachmentSha256(attachment: EmailAttachment): string | undefined {
+  const value = attachment.contentHashSha256;
+  return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value.trim()) ? value.trim().toLowerCase() : undefined;
 }
 
 export interface EmailDetail {
@@ -206,6 +215,12 @@ function mapStatusToMessage(status: number, body: string, notFound = DEFAULT_NOT
   if (status === 404) {
     return notFound;
   }
+  if (status === 429) {
+    return (
+      "OpenArchiver's rate limit was hit (429) and did not clear within the retry budget " +
+      "(OPENARCHIVER_RATE_LIMIT_WAIT_MS). Wait about a minute and try again, or make fewer calls."
+    );
+  }
   const detail = body.trim().slice(0, 300);
   return `OpenArchiver request failed (${status})${detail ? `: ${detail}` : ""}`;
 }
@@ -272,6 +287,38 @@ export function encodeEmailId(id: string): string {
   return encodeURIComponent(id);
 }
 
+/** How long to wait on a rate-limited (429) request, by default: OpenArchiver's limiter counts
+ * per minute, so up to a minute is what it can take to clear. */
+export const DEFAULT_RATE_LIMIT_WAIT_MS = 60_000;
+const RATE_LIMIT_MAX_RETRIES = 4;
+const RATE_LIMIT_FIRST_BACKOFF_MS = 2_000;
+
+export interface RetryOptions {
+  /** Total time one request may spend waiting on 429 answers; 0 turns retries off. */
+  maxWaitMs?: number;
+  /** Injectable for tests. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * How long a 429 asks to wait, in ms: `Retry-After` (seconds or an HTTP date), else the
+ * `RateLimit-Reset` seconds that OpenArchiver's limiter (express-rate-limit) sends; undefined
+ * when neither is usable.
+ */
+export function retryAfterMs(headers: Headers, now = Date.now()): number | undefined {
+  const retryAfter = headers.get("retry-after")?.trim();
+  if (retryAfter) {
+    if (/^\d+$/.test(retryAfter)) return Number(retryAfter) * 1000;
+    const date = Date.parse(retryAfter);
+    if (!Number.isNaN(date)) return Math.max(0, date - now);
+  }
+  const reset = headers.get("ratelimit-reset")?.trim();
+  if (reset && /^\d+$/.test(reset)) return Number(reset) * 1000;
+  return undefined;
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 /** Thin client over the OpenArchiver REST API. `fetch` is injectable for testing. */
 export class OpenArchiverClient {
   constructor(
@@ -280,6 +327,7 @@ export class OpenArchiverClient {
     private readonly fetchImpl: FetchLike = fetch,
     private readonly timeoutMs = 30_000,
     private readonly maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
+    private readonly retry: RetryOptions = {},
   ) {}
 
   private async json(res: Response): Promise<unknown> {
@@ -407,7 +455,32 @@ export class OpenArchiverClient {
     };
   }
 
+  /**
+   * One API request, retried while OpenArchiver answers 429: each wait follows the server's
+   * Retry-After / RateLimit-Reset (else 2 s, 4 s, 8 s, …), and all waits of one request together
+   * stay within the retry budget. When the next wait would not fit, the 429 is reported.
+   */
   private async request(pathAndQuery: string, notFound?: string): Promise<Response> {
+    const budget = this.retry.maxWaitMs ?? DEFAULT_RATE_LIMIT_WAIT_MS;
+    const sleep = this.retry.sleep ?? defaultSleep;
+    let waited = 0;
+    for (let attempt = 0; ; attempt++) {
+      const res = await this.requestOnce(pathAndQuery);
+      if (res.status === 429 && attempt < RATE_LIMIT_MAX_RETRIES) {
+        // A small margin past the reset, so the retry does not land in the old window.
+        const wait = (retryAfterMs(res.headers) ?? RATE_LIMIT_FIRST_BACKOFF_MS * 2 ** attempt) + 250;
+        if (waited + wait <= budget) {
+          await res.body?.cancel().catch(() => {});
+          await sleep(wait);
+          waited += wait;
+          continue;
+        }
+      }
+      return this.check(res, notFound);
+    }
+  }
+
+  private async requestOnce(pathAndQuery: string): Promise<Response> {
     const url = `${this.apiBase}${pathAndQuery}`;
     let res: Response;
     try {
@@ -423,6 +496,10 @@ export class OpenArchiverClient {
       const reason = err instanceof Error ? err.message : String(err);
       throw new OpenArchiverError(`Request to OpenArchiver failed: ${reason}`);
     }
+    return res;
+  }
+
+  private async check(res: Response, notFound?: string): Promise<Response> {
     if (res.status >= 300 && res.status < 400) {
       await res.body?.cancel().catch(() => {});
       const location = res.headers.get("location");

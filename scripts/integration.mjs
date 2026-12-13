@@ -3,7 +3,8 @@
 // compose, bootstrap it (auto-create admin -> login -> API key -> mbox ingestion
 // source), wait for the import + search index to populate, then drive the *built*
 // MCP server (dist/index.js) over stdio against that instance and assert that
-// search_archive, suggest_archive_values, get_email, check_integrity and get_attachment all work against the real REST API.
+// search_archive, suggest_archive_values, get_email, list_attachments, check_integrity and get_attachment all work against
+// the real REST API.
 //
 // Requires Docker + `docker compose` v2. Creates and (in `finally`) destroys the
 // stack with `down -v`, so each run starts from zero users — which lets
@@ -284,6 +285,9 @@ async function runMcpAssertions(apiKey) {
       `check_integrity did not pass for a freshly ingested email:\n${integrity}`,
     );
     console.log("  check_integrity ok (hashes verified)");
+    const withHashes = toolText(await client.callTool({ name: "check_integrity", arguments: { id, showHashes: true } }));
+    assert.match(withHashes, /^ {6}sha256: {3}[0-9a-f]{64}$/m, `check_integrity(showHashes) printed no hash:\n${withHashes}`);
+    console.log("  check_integrity showHashes ok");
 
     // 4. get_email on the attachment message, then get_attachment on note.txt.
     //    Find a hit that actually carries the note.txt attachment.
@@ -310,6 +314,21 @@ async function runMcpAssertions(apiKey) {
       `get_attachment did not return the note.txt content:\n${attachment.slice(0, 300)}`,
     );
     console.log("  get_attachment ok (note.txt content returned)");
+
+    // 4b. list_attachments finds note.txt by extension and by type, and nothing for images.
+    const listCall = async (args) =>
+      toolText(await client.callTool({ name: "list_attachments", arguments: { from: ["alice@example.com"], ...args } }));
+    const byExt = await listCall({ extensions: ["txt"], showStoragePath: true });
+    assert.match(
+      byExt,
+      new RegExp(`^2026-06-01 \\| alice@example\\.com \\| \\S+ \\| note\\.txt \\| [^|]+ \\| [^|]+ \\| [-0-9a-f]+ \\| ${storagePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"),
+      `list_attachments(extensions txt):\n${byExt}`,
+    );
+    const byType = await listCall({ mimeTypes: ["text/"] });
+    assert.match(byType, /\| note\.txt \|/, `list_attachments(mimeTypes text/):\n${byType}`);
+    const images = await listCall({ mimeTypes: ["image/"] });
+    assert.match(images, /^0 attachment\(s\) matching type image\//m, `list_attachments(mimeTypes image/):\n${images}`);
+    console.log("  list_attachments ok (by extension, by type, none for images)");
 
     // 5. Robustness: an unknown id surfaces a clean error, not a crash.
     const missing = await client.callTool({ name: "get_email", arguments: { id: "does-not-exist" } });

@@ -3,6 +3,20 @@
 All notable changes to this project are documented here. Releases before 1.5.0 are described
 in the [GitHub Releases](https://github.com/arnd/openarchiver-mcp/releases).
 
+## Unreleased
+
+### Added
+- **`list_attachments` tool**: attachments by MIME type prefix, file extension and minimum size across
+  the emails a search finds, one line each (date, sender, email id, filename, type, size, SHA-256 when
+  available, optionally `storagePath`). Takes the `search_archive` filters, scans one page of up to 25
+  emails with attachments per call, and reports emails it skipped, could not read or did not reach
+  because of the rate limit. For targeted questions, not for whole-archive reconciliation.
+- `check_integrity` option `showHashes`: the stored SHA-256 of every item, not only of failed ones.
+- `get_email` shows each attachment's exact size in bytes next to the readable one, and its SHA-256
+  when the API sends `contentHashSha256` (OpenArchiver up to 0.7.0 does not).
+- HTTP 429 is retried as the server's `Retry-After` says, up to `OPENARCHIVER_RATE_LIMIT_WAIT_MS`
+  (default 60 s) per request; `0` turns it off.
+
 ## 1.6.1
 
 ### Fixed
