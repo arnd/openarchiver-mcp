@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. Releases before 1.5.0 are described
 in the [GitHub Releases](https://github.com/arnd/openarchiver-mcp/releases).
 
-## Unreleased
+## 1.7.0
 
 ### Added
 - **`list_attachments` tool**: attachments by MIME type prefix, file extension and minimum size across
