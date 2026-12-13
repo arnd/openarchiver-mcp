@@ -1,12 +1,14 @@
 import { convert as htmlToText } from "html-to-text";
 
-import type {
-  EmailDetail,
-  IntegrityCheckResult,
-  SearchParams,
-  SearchResponse,
-  SuggestField,
-  ThreadEmail,
+import type { AttachmentFilter, ListAttachmentsResult } from "./attachments.js";
+import {
+  attachmentSha256,
+  type EmailDetail,
+  type IntegrityCheckResult,
+  type SearchParams,
+  type SearchResponse,
+  type SuggestField,
+  type ThreadEmail,
 } from "./client.js";
 
 /** Format an epoch-millis number or ISO string as an ISO timestamp; fall back to the raw value. */
@@ -30,7 +32,13 @@ export function formatBytes(bytes: number | undefined): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** Render search results as a compact, id-forward text block. */
+/** Readable size plus the exact byte count once they differ, e.g. "1.2 MB (1 234 567 bytes)":
+ * the exact count is what a comparison with local files needs. */
+export function formatSize(bytes: number | undefined): string {
+  if (bytes == null || bytes < 1024) return formatBytes(bytes);
+  return `${formatBytes(bytes)} (${bytes.toLocaleString("en-US").replace(/,/g, " ")} bytes)`;
+}
+
 /** One-line summary of the structured filters a search ran with, or "" when none were set.
  * Echoed above the results so the caller can see what the hit list is narrowed to. */
 export function describeSearchFilters(params: SearchParams): string {
@@ -310,9 +318,11 @@ export function formatEmail(detail: EmailDetail, body: string, options: FormatEm
     lines.push("", `Attachments (${attachments.length}):`);
     attachments.forEach((a, index) => {
       lines.push(
-        `  [${index}] ${a.filename || "(unnamed)"} — ${a.mimeType || "?"}, ${formatBytes(a.sizeBytes)}`,
+        `  [${index}] ${a.filename || "(unnamed)"} — ${a.mimeType || "?"}, ${formatSize(a.sizeBytes)}`,
         `      storagePath: ${a.storagePath ?? "?"}`,
       );
+      const sha256 = attachmentSha256(a);
+      if (sha256) lines.push(`      sha256: ${sha256}`);
     });
   } else {
     lines.push("", "Attachments: none");
@@ -447,9 +457,13 @@ export function stripHtml(html: string): string {
 /**
  * Render an integrity report. The verdict goes first — that is the whole point of
  * the call — and full hashes are only spelled out for items that failed, so a
- * clean report stays short.
+ * clean report stays short; `showHashes` adds the stored hash of every passing item.
  */
-export function formatIntegrityResults(id: string, results: IntegrityCheckResult[]): string {
+export function formatIntegrityResults(
+  id: string,
+  results: IntegrityCheckResult[],
+  options: { showHashes?: boolean } = {},
+): string {
   if (results.length === 0) {
     return `Integrity check for ${id}: no items returned by OpenArchiver.`;
   }
@@ -474,8 +488,97 @@ export function formatIntegrityResults(id: string, results: IntegrityCheckResult
         `      stored:   ${result.storedHash || "(none)"}`,
         `      computed: ${result.computedHash || "(unreadable)"}`,
       );
+    } else if (options.showHashes) {
+      lines.push(`      sha256:   ${result.storedHash || "(none)"}`);
     }
   }
 
+  return lines.join("\n");
+}
+
+/** One-line summary of an attachment filter, e.g. "type image/ | application/pdf or extension .pdf; at least 1.0 MB". */
+export function describeAttachmentFilter(filter: AttachmentFilter): string {
+  const kinds: string[] = [];
+  if (filter.mimeTypes?.length) kinds.push(`type ${filter.mimeTypes.join(" | ")}`);
+  if (filter.extensions?.length) {
+    kinds.push(`extension ${filter.extensions.map((e) => `.${e.trim().replace(/^\.+/, "")}`).join(" | ")}`);
+  }
+  const parts = kinds.length ? [kinds.join(" or ")] : [];
+  if (filter.minSize !== undefined) parts.push(`at least ${formatSize(filter.minSize)}`);
+  return parts.join("; ");
+}
+
+/** The Meilisearch hit cap: totals stop here and later pages come back empty. */
+const SEARCH_TOTAL_CAP = 1000;
+
+/**
+ * Render one list_attachments page: a header saying which emails were scanned, one line per
+ * attachment (date | sender | email id | filename | type | size [| sha256] [| storagePath]),
+ * then what was left out and how to go on.
+ */
+export function formatAttachmentList(
+  result: ListAttachmentsResult,
+  options: { filter?: string; showStoragePath?: boolean } = {},
+): string {
+  const { search, rows } = result;
+  const page = search.page || 1;
+  const offset = (page - 1) * (search.limit || result.pageHits || 1);
+  const scope = options.filter ? ` matching ${options.filter}` : "";
+  if (result.pageHits === 0) {
+    return page > 1
+      ? `No emails with attachments on page ${page} (of ${search.totalPages}).`
+      : "No emails with attachments match these filters.";
+  }
+
+  const lines = [
+    `${rows.length} attachment(s)${scope} in emails ${offset + 1}–${offset + result.pageHits} of ` +
+      `${search.total}${search.total >= SEARCH_TOTAL_CAP ? "+" : ""} with attachments (page ${page}/${search.totalPages}).`,
+  ];
+  if (rows.length) {
+    lines.push("", "date | from | email id | filename | type | size | sha256" + (options.showStoragePath ? " | storagePath" : ""));
+    for (const r of rows) {
+      const cells = [
+        r.sentAt ? formatDate(r.sentAt).slice(0, 10) : "?",
+        r.sender || "?",
+        r.emailId,
+        r.filename || "(unnamed)",
+        r.mimeType || "?",
+        formatSize(r.sizeBytes),
+        r.sha256 ?? "-",
+      ];
+      if (options.showStoragePath) cells.push(r.storagePath ?? "?");
+      lines.push(cells.join(" | "));
+    }
+  }
+
+  const notes: string[] = [];
+  if (result.skippedByName) {
+    notes.push(`${result.skippedByName} email(s) skipped without opening: no attachment name has a wanted extension.`);
+  }
+  if (rows.length && rows.every((r) => !r.sha256)) {
+    notes.push("This OpenArchiver version does not send attachment hashes; check_integrity with showHashes gives them per email.");
+  }
+  if (result.failed.length) {
+    notes.push(`${result.failed.length} email(s) could not be read: ` + result.failed.map((f) => `${f.id} (${f.error})`).join("; "));
+  }
+  if (result.rateLimited.length) {
+    notes.push(
+      `Rate limit: ${result.rateLimited.length} email(s) not checked, run page ${page} again in a minute: ` +
+        result.rateLimited.join(", "),
+    );
+  }
+  if (search.ccBccFallback) {
+    notes.push("cc/bcc were applied to this page only (OpenArchiver < 0.7.0), so it may hold fewer emails.");
+  }
+  if (page < search.totalPages) {
+    notes.push(`More: page ${page + 1}.`);
+  }
+  if (search.total >= SEARCH_TOTAL_CAP) {
+    notes.push(
+      `The search index stops counting at ${SEARCH_TOTAL_CAP} hits and serves no pages beyond them: ` +
+        "narrow the date range (dateFrom/dateTo) or the senders to reach older emails.",
+    );
+  }
+  if (notes.length) lines.push("", ...notes);
   return lines.join("\n");
 }

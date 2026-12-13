@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_RESPONSE_BYTES } from "./client.js";
+import { DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_RATE_LIMIT_WAIT_MS } from "./client.js";
 
 export interface OpenArchiverConfig {
   /** Effective API base, e.g. https://host/api/v1 (no trailing slash). */
@@ -8,6 +8,8 @@ export interface OpenArchiverConfig {
   timeoutMs: number;
   /** Upper bound for one response body in bytes. */
   maxResponseBytes: number;
+  /** Total wait per request while OpenArchiver answers 429 (0 = no retries). */
+  rateLimitWaitMs: number;
 }
 
 /**
@@ -44,6 +46,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): OpenArchiverCo
 
   const timeoutMs = Number.parseInt(env.OPENARCHIVER_TIMEOUT_MS ?? "", 10);
   const maxResponseBytes = Number.parseInt(env.OPENARCHIVER_MAX_RESPONSE_BYTES ?? "", 10);
+  const rateLimitWaitMs = Number.parseInt(env.OPENARCHIVER_RATE_LIMIT_WAIT_MS ?? "", 10);
 
   return {
     apiBase: normalizeApiBase(baseUrl),
@@ -53,5 +56,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): OpenArchiverCo
       Number.isSafeInteger(maxResponseBytes) && maxResponseBytes > 0
         ? maxResponseBytes
         : DEFAULT_MAX_RESPONSE_BYTES,
+    rateLimitWaitMs:
+      Number.isSafeInteger(rateLimitWaitMs) && rateLimitWaitMs >= 0 ? rateLimitWaitMs : DEFAULT_RATE_LIMIT_WAIT_MS,
   };
 }

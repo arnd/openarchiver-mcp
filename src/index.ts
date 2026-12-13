@@ -8,11 +8,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { simpleParser } from "mailparser";
 import { z } from "zod";
+import { DEFAULT_ATTACHMENT_SCAN, listAttachments, MAX_ATTACHMENT_SCAN } from "./attachments.js";
 import { OpenArchiverClient, OpenArchiverError } from "./client.js";
 import { loadConfig } from "./config.js";
 import {
   classifyAttachment,
+  describeAttachmentFilter,
   describeSearchFilters,
+  formatAttachmentList,
   formatEmail,
   formatHeaderLines,
   formatIntegrityResults,
@@ -49,8 +52,12 @@ Environment:
   OPENARCHIVER_TIMEOUT_MS optional  request timeout in ms (default 30000)
   OPENARCHIVER_MAX_RESPONSE_BYTES
                           optional  max size of one API response in bytes (default 268435456 = 256 MiB)
+  OPENARCHIVER_RATE_LIMIT_WAIT_MS
+                          optional  how long one request may wait on rate limiting (HTTP 429)
+                                    before giving up, in ms (default 60000; 0 = no retries)
 
-Tools: search_archive, suggest_archive_values, get_email, check_integrity, get_attachment (all read-only).
+Tools: search_archive, suggest_archive_values, get_email, list_attachments, check_integrity,
+       get_attachment (all read-only).
 Docs: https://github.com/arnd/openarchiver-mcp`;
 
 type ToolResult = {
@@ -100,6 +107,7 @@ async function main(): Promise<void> {
         fetch,
         config.timeoutMs,
         config.maxResponseBytes,
+        { maxWaitMs: config.rateLimitWaitMs },
       );
     }
     return client;
@@ -117,9 +125,11 @@ async function main(): Promise<void> {
         "the /api/v1 suffix is added automatically) and OPENARCHIVER_API_KEY (an API key with the " +
         "'search:archive' and 'read:archive' permissions). Optional: OPENARCHIVER_TIMEOUT_MS " +
         "(request timeout in ms, default 30000) and OPENARCHIVER_MAX_RESPONSE_BYTES (max size of one " +
-        "API response, default 256 MiB). Typical workflow: search_archive to find emails " +
+        "API response, default 256 MiB) and OPENARCHIVER_RATE_LIMIT_WAIT_MS (how long to wait out HTTP 429, " +
+        "default 60000). Typical workflow: search_archive to find emails " +
         "(returns ids; suggest_archive_values finds exact sender/mailbox addresses for its filters) → get_email to read one by id (lists attachments with a storagePath) → " +
-        "get_attachment to download an attachment. check_integrity re-verifies an archived email's " +
+        "get_attachment to download an attachment. list_attachments lists attachments by type, extension and size " +
+        "across the emails a search finds. check_integrity re-verifies an archived email's " +
         "SHA-256 hashes on demand. An authentication error or a '… is not set' error " +
         "means these environment variables are missing or invalid in the client configuration.",
     },
@@ -150,6 +160,26 @@ async function main(): Promise<void> {
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/, "use yyyy-mm-dd");
 
+  // keywords and structured filters, shared by search_archive and list_attachments.
+  const searchFilters = {
+    keywords: z
+      .string()
+      .optional()
+      .describe("Search query, e.g. 'invoice' or 'contract renewal'. Optional when a filter is set."),
+    from: addressList("Only emails from these senders."),
+    notFrom: addressList("Exclude emails from these senders."),
+    to: addressList("Only emails to these recipients (matches To, Cc or Bcc)."),
+    notTo: addressList("Exclude emails to these recipients (To, Cc and Bcc)."),
+    cc: exactAddressList(
+      "Only emails with one of these addresses in Cc (only that field, unlike `to`), e.g. to find " +
+        "where someone was only copied.",
+    ),
+    bcc: exactAddressList("Only emails with one of these addresses in Bcc (only that field)."),
+    mailboxes: addressList("Only emails archived from these mailbox accounts."),
+    dateFrom: day.optional().describe("Sent on or after this day (UTC, yyyy-mm-dd, inclusive)."),
+    dateTo: day.optional().describe("Sent on or before this day (UTC, yyyy-mm-dd, inclusive)."),
+  };
+
   server.registerTool(
     "search_archive",
     {
@@ -165,22 +195,7 @@ async function main(): Promise<void> {
         "OpenArchiver 0.7.0; on older versions they are applied to each returned page instead (the " +
         "output then says so, and a page may hold fewer hits than `limit`).",
       inputSchema: {
-        keywords: z
-          .string()
-          .optional()
-          .describe("Search query, e.g. 'invoice' or 'contract renewal'. Optional when a filter is set."),
-        from: addressList("Only emails from these senders."),
-        notFrom: addressList("Exclude emails from these senders."),
-        to: addressList("Only emails to these recipients (matches To, Cc or Bcc)."),
-        notTo: addressList("Exclude emails to these recipients (To, Cc and Bcc)."),
-        cc: exactAddressList(
-          "Only emails with one of these addresses in Cc (only that field, unlike `to`), e.g. to find " +
-            "where someone was only copied.",
-        ),
-        bcc: exactAddressList("Only emails with one of these addresses in Bcc (only that field)."),
-        mailboxes: addressList("Only emails archived from these mailbox accounts."),
-        dateFrom: day.optional().describe("Sent on or after this day (UTC, yyyy-mm-dd, inclusive)."),
-        dateTo: day.optional().describe("Sent on or before this day (UTC, yyyy-mm-dd, inclusive)."),
+        ...searchFilters,
         hasAttachments: z
           .boolean()
           .optional()
@@ -255,7 +270,8 @@ async function main(): Promise<void> {
       title: "Read a full archived email",
       description:
         "Fetch a single archived email by id: metadata (incl. sent and archived time), full body text, the list of attachments " +
-        "(each with a `storagePath` you can pass to `get_attachment`), and — if it belongs to a " +
+        "(each with its size, a `storagePath` you can pass to `get_attachment`, and its SHA-256 where the " +
+        "OpenArchiver version sends it), and — if it belongs to a " +
         "conversation — a compact thread overview (date, sender and id of each message, the open one " +
         "marked; subjects only where they differ). Open another thread message by passing its id to get_email. " +
         "With includeHeaders, also the original header block (Received chain, Authentication-Results, " +
@@ -308,24 +324,108 @@ async function main(): Promise<void> {
   );
 
   server.registerTool(
+    "list_attachments",
+    {
+      title: "List attachments by type and size",
+      description:
+        "List the attachments of the emails a search finds, filtered by MIME type, file extension and " +
+        "minimum size: one line per attachment with date, sender, email id, filename, type, size and " +
+        "SHA-256 (when the OpenArchiver version sends it). Takes the same keywords and filters as " +
+        "search_archive. Meant for targeted questions such as 'which PDFs did example.com send in " +
+        "2022?' or 'photos from alice@ last summer', not for scanning or reconciling the whole archive: " +
+        "the API cannot filter by attachment type, so each call runs one search page of emails with " +
+        "attachments and opens up to " + MAX_ATTACHMENT_SCAN + " of them one by one (rate-limited " +
+        "by the server). Narrow by sender and date first; go on with `page`. The search index serves " +
+        "at most 1000 hits per query, so split longer periods by date. To download one, take its " +
+        "storagePath (showStoragePath, or get_email) to get_attachment.",
+      inputSchema: {
+        ...searchFilters,
+        mimeTypes: z
+          .array(z.string().trim().min(1).max(100))
+          .min(1)
+          .max(20)
+          .optional()
+          .describe("MIME type prefixes, OR-combined, e.g. ['image/'] or ['application/pdf']; case-insensitive."),
+        extensions: z
+          .array(z.string().trim().min(1).max(20).regex(/^\.?[^./\\\s]+$/, "one extension, e.g. 'pdf' or '.jpg'"))
+          .min(1)
+          .max(20)
+          .optional()
+          .describe(
+            "File extensions, OR-combined, e.g. ['pdf', 'jpg', 'heic']. An attachment matching a mimeTypes " +
+              "prefix or an extension is listed. An extension-only filter also skips emails whose " +
+              "attachment names do not fit, without opening them, so it is the cheaper filter.",
+          ),
+        minSize: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe("Minimum attachment size in bytes, e.g. 100000 to leave out small inline logos."),
+        sort: z
+          .enum(["date_desc", "date_asc"])
+          .optional()
+          .describe("Email order: 'date_desc' newest first (default), 'date_asc' oldest first."),
+        page: z.number().int().min(1).optional().describe("Search page (default 1); the output names the next one."),
+        pageSize: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_ATTACHMENT_SCAN)
+          .optional()
+          .describe(`Emails scanned per call (default ${DEFAULT_ATTACHMENT_SCAN}, at most ${MAX_ATTACHMENT_SCAN}).`),
+        showStoragePath: z
+          .boolean()
+          .optional()
+          .describe("Add each attachment's storagePath (for get_attachment) to its line (default false)."),
+      },
+    },
+    async ({ mimeTypes, extensions, minSize, page, pageSize, showStoragePath, ...search }) => {
+      try {
+        if (search.dateFrom && search.dateTo && search.dateFrom > search.dateTo) {
+          return errorResult(new OpenArchiverError("dateFrom must not be after dateTo."));
+        }
+        const filter = { mimeTypes, extensions, minSize };
+        const result = await listAttachments(getClient(), { search, filter, page, pageSize });
+        const searchDesc = describeSearchFilters(search);
+        return text(
+          (searchDesc ? `Filters: ${searchDesc}\n` : "") +
+            formatAttachmentList(result, { filter: describeAttachmentFilter(filter), showStoragePath }),
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
     "check_integrity",
     {
       title: "Verify an archived email's integrity",
       description:
         "Re-compute the SHA-256 hashes of an archived email and each of its attachments and compare " +
         "them against the hashes stored at archival time. Use this to prove an archived message has " +
-        "not been altered or corrupted in storage. Returns a per-item pass/fail report.",
+        "not been altered or corrupted in storage. Returns a per-item pass/fail report; with showHashes " +
+        "also every item's stored SHA-256. Each call re-reads and re-hashes the stored files, so it is " +
+        "slow for large emails and not meant for bulk use.",
       inputSchema: {
         id: z
           .string()
           .min(1)
           .describe("The archived email id (a UUID), as returned by search_archive."),
+        showHashes: z
+          .boolean()
+          .optional()
+          .describe(
+            "Also list the stored SHA-256 of every item that passed, e.g. to compare attachments with " +
+              "local files (default false: hashes are shown only for failed items).",
+          ),
       },
     },
-    async ({ id }) => {
+    async ({ id, showHashes }) => {
       try {
         const results = await getClient().checkIntegrity(id);
-        return text(formatIntegrityResults(id, results));
+        return text(formatIntegrityResults(id, results, { showHashes }));
       } catch (err) {
         return errorResult(err);
       }

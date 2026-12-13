@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  attachmentSha256,
   buildSearchQuery,
   encodeEmailId,
   hasSearchFilters,
@@ -9,6 +10,7 @@ import {
   OpenArchiverError,
   parseContentDispositionFilename,
   readBounded,
+  retryAfterMs,
 } from "./client.js";
 
 interface Recorded {
@@ -490,5 +492,99 @@ describe("OpenArchiverClient.suggestValues", () => {
   it("explains a 404 as a missing endpoint on old versions", async () => {
     const client = new OpenArchiverClient("https://host/api/v1", "k", stubFetch(jsonResponse({}, 404)));
     await assert.rejects(client.suggestValues("from"), /needs 0\.5\.2\+/);
+  });
+});
+
+describe("attachmentSha256", () => {
+  it("returns a well-formed hash lower-cased, otherwise undefined", () => {
+    assert.equal(attachmentSha256({ contentHashSha256: ` ${"AB".repeat(32)} ` }), "ab".repeat(32));
+    assert.equal(attachmentSha256({}), undefined);
+    assert.equal(attachmentSha256({ contentHashSha256: null }), undefined);
+    assert.equal(attachmentSha256({ contentHashSha256: "abc" }), undefined);
+  });
+});
+
+describe("retryAfterMs", () => {
+  it("reads Retry-After seconds or date, else RateLimit-Reset", () => {
+    assert.equal(retryAfterMs(new Headers({ "retry-after": "42" })), 42_000);
+    const now = Date.parse("2026-12-13T10:00:00Z");
+    assert.equal(retryAfterMs(new Headers({ "retry-after": "Sun, 13 Dec 2026 10:00:30 GMT" }), now), 30_000);
+    assert.equal(retryAfterMs(new Headers({ "ratelimit-reset": "17" })), 17_000);
+    assert.equal(retryAfterMs(new Headers({ "retry-after": "soon" })), undefined);
+    assert.equal(retryAfterMs(new Headers()), undefined);
+  });
+});
+
+describe("rate limiting (429)", () => {
+  const ok = { id: "e1" };
+  const limited = (headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify({ status: 429, message: "Too many requests" }), { status: 429, headers });
+
+  /** A fetch that answers with the given responses in turn. */
+  function sequence(responses: Response[], calls: string[] = []): typeof fetch {
+    return (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      const next = responses.shift();
+      if (!next) throw new Error("unexpected extra request");
+      return next;
+    }) as typeof fetch;
+  }
+
+  it("waits as Retry-After says and retries", async () => {
+    const waits: number[] = [];
+    const calls: string[] = [];
+    const client = new OpenArchiverClient(
+      "https://host/api/v1",
+      "k",
+      sequence([limited({ "retry-after": "3" }), jsonResponse(ok)], calls),
+      30_000,
+      undefined,
+      { sleep: async (ms) => void waits.push(ms) },
+    );
+    assert.deepEqual(await client.getEmail("e1"), ok);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(waits, [3_250]);
+  });
+
+  it("backs off exponentially without a hint", async () => {
+    const waits: number[] = [];
+    const client = new OpenArchiverClient(
+      "https://host/api/v1",
+      "k",
+      sequence([limited(), limited(), jsonResponse(ok)]),
+      30_000,
+      undefined,
+      { sleep: async (ms) => void waits.push(ms) },
+    );
+    await client.getEmail("e1");
+    assert.deepEqual(waits, [2_250, 4_250]);
+  });
+
+  it("gives up with an actionable 429 once the next wait would exceed the budget", async () => {
+    const waits: number[] = [];
+    const client = new OpenArchiverClient(
+      "https://host/api/v1",
+      "k",
+      sequence([limited({ "retry-after": "30" }), limited({ "retry-after": "40" })]),
+      30_000,
+      undefined,
+      { maxWaitMs: 60_000, sleep: async (ms) => void waits.push(ms) },
+    );
+    await assert.rejects(client.getEmail("e1"), (err: OpenArchiverError) => {
+      assert.equal(err.status, 429);
+      assert.match(err.message, /rate limit .*\(429\).*OPENARCHIVER_RATE_LIMIT_WAIT_MS/);
+      return true;
+    });
+    assert.deepEqual(waits, [30_250]);
+  });
+
+  it("does not retry when the budget is 0", async () => {
+    const calls: string[] = [];
+    const client = new OpenArchiverClient("https://host/api/v1", "k", sequence([limited()], calls), 30_000, undefined, {
+      maxWaitMs: 0,
+      sleep: async () => assert.fail("must not wait"),
+    });
+    await assert.rejects(client.getEmail("e1"), { status: 429 });
+    assert.equal(calls.length, 1);
   });
 });

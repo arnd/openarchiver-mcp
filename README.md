@@ -12,14 +12,15 @@ Desktop, …) search and read your [OpenArchiver](https://openarchiver.com) emai
 > compatibility. Please report issues [here](https://github.com/arnd/openarchiver-mcp/issues), not
 > to the OpenArchiver project.
 
-It is a thin, typed wrapper around the OpenArchiver REST API and exposes five tools:
+It is a thin, typed wrapper around the OpenArchiver REST API and exposes six tools:
 
 | Tool | What it does |
 |------|--------------|
 | `search_archive` | Full-text search across archived emails (subject, body, **and extracted attachment text**), optionally narrowed by **filters**: sender / recipient / mailbox (exact or `*@domain`, `name@*`, also as exclusions), **Cc / Bcc only** (exact addresses), date range, with/without attachments, which parts to search in, and sort order (newest, oldest, relevance). Keywords are optional when a filter is set. Returns compact hits, each with an `id`. Filters need OpenArchiver 0.5.2+; older versions silently ignore them. Cc/Bcc are filtered by the server from 0.7.0; against 0.5.2–0.6.x the MCP applies them to each returned page itself and says so in the output. |
 | `suggest_archive_values` | Look up the exact sender addresses (`from`) or archived mailbox accounts (`mailboxes`) that match part of a name or address — up to 10, most frequent first, within what the API key may search. Feeds the `from` / `mailboxes` filters of `search_archive`. Needs OpenArchiver 0.5.2+. |
-| `get_email` | Fetch one email by id: metadata (incl. sent and archived time), full body, an attachment list (each with a `storagePath`), and for replies/conversations a compact **thread overview** — one line per message (date, sender, id; subject only where it differs from `Re:`/`AW:`), the open one marked, at most 20 around it. References only; open another message with its id. To, Cc and Bcc are shown on separate lines (taken from the message headers; the API's own recipient list does not tell them apart). With `includeHeaders: true` it also returns the original header block (Received chain, Authentication-Results, DKIM/ARC, List-*, …), capped at 20 000 characters: delivery, authentication, addressing, threading and `List-*` headers stay complete, signature headers keep every tag but lose their base64 payload, and any other header over 500 characters is cut to its first 200 — `fullHeaders: true` turns the shortening off. |
-| `check_integrity` | Re-compute the SHA-256 hashes of an archived email and its attachments and compare them against the hashes stored at archival time — proof that a message has not been altered or corrupted in storage. |
+| `get_email` | Fetch one email by id: metadata (incl. sent and archived time), full body, an attachment list (each with its size — readable and exact bytes — a `storagePath`, and its SHA-256 once OpenArchiver sends it; up to at least 0.7.0 it does not), and for replies/conversations a compact **thread overview** — one line per message (date, sender, id; subject only where it differs from `Re:`/`AW:`), the open one marked, at most 20 around it. References only; open another message with its id. To, Cc and Bcc are shown on separate lines (taken from the message headers; the API's own recipient list does not tell them apart). With `includeHeaders: true` it also returns the original header block (Received chain, Authentication-Results, DKIM/ARC, List-*, …), capped at 20 000 characters: delivery, authentication, addressing, threading and `List-*` headers stay complete, signature headers keep every tag but lose their base64 payload, and any other header over 500 characters is cut to its first 200 — `fullHeaders: true` turns the shortening off. |
+| `list_attachments` | List attachments by **MIME type prefix** (`image/`, `application/pdf`), **file extension** and **minimum size**, across the emails a search finds — same keywords and filters as `search_archive`. One line per attachment: date, sender, email id, filename, type, size, SHA-256 (when the API sends it), optionally the `storagePath`. The API cannot filter by attachment type, so each call searches one page of emails with attachments (up to 25) and opens them one by one; an extension-only filter skips emails whose attachment names rule them out without opening them. Meant for targeted questions ("which PDFs did example.com send in 2022?"), **not** for reconciling the whole archive: the search index serves at most 1000 hits per query, and every email costs one request against the server's rate limit. |
+| `check_integrity` | Re-compute the SHA-256 hashes of an archived email and its attachments and compare them against the hashes stored at archival time — proof that a message has not been altered or corrupted in storage. Hashes are printed for failed items; `showHashes: true` prints the stored hash of every item (each call re-reads and re-hashes the stored files, so it is slow for big emails). |
 | `get_attachment` | Download an attachment by its `storagePath`. Default returns it inline (text → text, images → image content, other binaries → base64). With `mode: "file"` it saves the bytes to a server-managed temp file and returns only the path — handy for large binaries to keep base64 out of the context (path only usable when the server runs locally; the server picks the path, callers can't). |
 
 All operations are **read-only**.
@@ -75,7 +76,7 @@ npm run test:integration  # full end-to-end test against a real OpenArchiver (ne
 **throwaway OpenArchiver stack** via `docker compose` (`test/integration/`), auto-creates an admin and
 API key, imports a small fixture mbox through the local-file (mbox) connector, then drives the built
 MCP server over stdio against that live instance and asserts `search_archive`, `get_email`,
-`check_integrity` and `get_attachment` all work. The stack is torn down (`docker compose down -v`) afterwards, so no state
+`list_attachments`, `check_integrity` and `get_attachment` all work. The stack is torn down (`docker compose down -v`) afterwards, so no state
 persists and no real secrets are involved.
 
 > Requires **Docker** and **`docker compose` v2**. It pulls the OpenArchiver stack images
@@ -113,6 +114,7 @@ The server reads two environment variables:
 | `OPENARCHIVER_API_KEY` | yes | your API key |
 | `OPENARCHIVER_TIMEOUT_MS` | no | request timeout, default `30000` |
 | `OPENARCHIVER_MAX_RESPONSE_BYTES` | no | max size of one API response in bytes, default `268435456` (256 MiB); larger responses — including attachments — are aborted with an error |
+| `OPENARCHIVER_RATE_LIMIT_WAIT_MS` | no | how long one request may wait while OpenArchiver answers `429 Too Many Requests`, default `60000`; `0` turns retries off |
 
 For local runs you can keep these in a `.env` file (see `.env.example`) and start the server with
 Node's built-in env-file support — no extra dependency required:
@@ -178,9 +180,11 @@ npx @modelcontextprotocol/inspector node --env-file=.env dist/index.js
 
 - `src/config.ts` — reads and validates env vars; normalizes the base URL to `…/api/v1`.
 - `src/client.ts` — `OpenArchiverClient` (`search`, `getEmail`, `checkIntegrity`, `download`); `fetch` is injectable for
-  testing; maps HTTP errors (401/403/404/…) to actionable messages.
+  testing; maps HTTP errors (401/403/404/…) to actionable messages and waits out `429` (see below).
+- `src/attachments.ts` — `list_attachments`: one search page, the emails opened four at a time, the
+  attachments filtered by type, extension and size.
 - `src/format.ts` — pure functions that render API responses into compact text for the model.
-- `src/index.ts` — registers the five MCP tools and serves them over stdio. `get_email` parses the
+- `src/index.ts` — registers the six MCP tools and serves them over stdio. `get_email` parses the
   raw RFC822 message (returned by the API) with [`mailparser`](https://nodemailer.com/extras/mailparser/)
   to produce a readable body.
 
@@ -194,7 +198,16 @@ network access required (the HTTP layer is mocked).
 - The storage download endpoint returns `application/octet-stream` for attachments, so `get_attachment`
   returns most binaries (e.g. PDFs) as base64. For **reading** PDF/Office content, prefer
   `search_archive` / `get_email`, which expose the server-side extracted text.
-- Meilisearch caps `total` at 1000 by default; use `page`/`limit` to paginate.
+- Meilisearch caps `total` at 1000 by default, and OpenArchiver leaves it there: pages beyond the
+  first 1000 hits come back empty. Narrow by date or sender to reach older emails.
+- OpenArchiver limits requests per client IP (default 100 per minute, `RATE_LIMIT_MAX_REQUESTS` /
+  `RATE_LIMIT_WINDOW_MS` on the server) and answers `429`. The client then waits as the server's
+  `Retry-After` header says (else 2 s, 4 s, 8 s, …) and retries, up to `OPENARCHIVER_RATE_LIMIT_WAIT_MS`
+  in total per request. `list_attachments` stops opening emails at a 429 that does not clear and lists
+  the ones it did not check, so the same page can be run again.
+- The API does not return attachment hashes (`content_hash_sha256` is only in OpenArchiver's database)
+  and cannot filter by attachment type or size. `get_email` and `list_attachments` show the hash as soon
+  as a version sends `contentHashSha256`; until then `check_integrity` with `showHashes` gives it per email.
 - Since OpenArchiver **0.6.0**, permissions are enforced per record: the download endpoint checks that
   the requested path belongs to an email the API key's role actually covers, and answers `404` (not
   `403`) when it does not, so a path cannot be probed. With a scoped key, `get_attachment` can

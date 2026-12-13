@@ -3,7 +3,10 @@ import { describe, it } from "node:test";
 import type { EmailDetail, IntegrityCheckResult, SearchResponse } from "./client.js";
 import {
   baseSubject,
+  describeAttachmentFilter,
   describeSearchFilters,
+  formatAttachmentList,
+  formatSize,
   classifyAttachment,
   formatBytes,
   formatEmail,
@@ -215,6 +218,106 @@ describe("stripHtml", () => {
   });
 });
 
+describe("formatSize", () => {
+  it("adds the exact byte count once the readable size rounds", () => {
+    assert.equal(formatSize(undefined), "? B");
+    assert.equal(formatSize(512), "512 B");
+    assert.equal(formatSize(74_611), "72.9 KB (74 611 bytes)");
+    assert.equal(formatSize(1_234_567), "1.2 MB (1 234 567 bytes)");
+  });
+});
+
+describe("formatEmail attachment details", () => {
+  const base: EmailDetail = {
+    id: "e1",
+    attachments: [{ filename: "a.pdf", mimeType: "application/pdf", sizeBytes: 74_611, storagePath: "p/a.pdf" }],
+  };
+
+  it("shows the exact size, and no hash line while the API sends none", () => {
+    const out = formatEmail(base, "");
+    assert.match(out, /\[0\] a\.pdf — application\/pdf, 72\.9 KB \(74 611 bytes\)/);
+    assert.doesNotMatch(out, /sha256/);
+  });
+
+  it("shows contentHashSha256 when a newer API sends it, ignoring malformed values", () => {
+    const hash = "AB".repeat(32);
+    const withHash = formatEmail({ ...base, attachments: [{ ...base.attachments![0], contentHashSha256: hash }] }, "");
+    assert.match(withHash, new RegExp(`storagePath: p/a\\.pdf\n      sha256: ${"ab".repeat(32)}`));
+    for (const bad of ["xyz", "", null]) {
+      const out = formatEmail({ ...base, attachments: [{ ...base.attachments![0], contentHashSha256: bad }] }, "");
+      assert.doesNotMatch(out, /sha256/);
+    }
+  });
+});
+
+describe("formatAttachmentList", () => {
+  const row = {
+    emailId: "e1",
+    sentAt: "2022-03-04T10:00:00.000Z",
+    sender: "billing@example.com",
+    filename: "invoice.pdf",
+    mimeType: "application/pdf",
+    sizeBytes: 74_611,
+    storagePath: "p/invoice.pdf",
+  };
+  const result = {
+    rows: [row],
+    search: { total: 45, page: 1, totalPages: 3, limit: 20 },
+    pageHits: 20,
+    opened: 20,
+    skippedByName: 0,
+    rateLimited: [] as string[],
+    failed: [] as { id: string; error: string }[],
+  };
+
+  it("prints one line per attachment and the next page", () => {
+    const out = formatAttachmentList(result, { filter: "type application/pdf" });
+    assert.match(out, /^1 attachment\(s\) matching type application\/pdf in emails 1–20 of 45 with attachments \(page 1\/3\)\./);
+    assert.match(out, /\n2022-03-04 \| billing@example\.com \| e1 \| invoice\.pdf \| application\/pdf \| 72\.9 KB \(74 611 bytes\) \| -\n/);
+    assert.match(out, /does not send attachment hashes; check_integrity with showHashes/);
+    assert.match(out, /More: page 2\./);
+    assert.doesNotMatch(out, /storagePath/);
+  });
+
+  it("adds hash and storagePath columns on request", () => {
+    const hash = "c".repeat(64);
+    const out = formatAttachmentList({ ...result, rows: [{ ...row, sha256: hash }] }, { showStoragePath: true });
+    assert.match(out, new RegExp(`\\| ${hash} \\| p/invoice\\.pdf$`, "m"));
+    assert.doesNotMatch(out, /does not send attachment hashes/);
+  });
+
+  it("reports skipped, failed and rate-limited emails, and the 1000-hit cap", () => {
+    const out = formatAttachmentList({
+      ...result,
+      rows: [],
+      search: { total: 1000, page: 40, totalPages: 40, limit: 25 },
+      pageHits: 25,
+      skippedByName: 3,
+      failed: [{ id: "e7", error: "boom" }],
+      rateLimited: ["e8", "e9"],
+    });
+    assert.match(out, /^0 attachment\(s\) in emails 976–1000 of 1000\+ with attachments/);
+    assert.match(out, /3 email\(s\) skipped without opening/);
+    assert.match(out, /1 email\(s\) could not be read: e7 \(boom\)/);
+    assert.match(out, /Rate limit: 2 email\(s\) not checked, run page 40 again in a minute: e8, e9/);
+    assert.match(out, /stops counting at 1000 hits/);
+    assert.doesNotMatch(out, /More: page/);
+  });
+
+  it("says when there is nothing to scan", () => {
+    const empty = { ...result, rows: [], pageHits: 0, search: { total: 0, page: 1, totalPages: 0, limit: 20 } };
+    assert.equal(formatAttachmentList(empty), "No emails with attachments match these filters.");
+  });
+
+  it("describes the filter", () => {
+    assert.equal(
+      describeAttachmentFilter({ mimeTypes: ["image/"], extensions: [".pdf", "heic"], minSize: 2048 }),
+      "type image/ or extension .pdf | .heic; at least 2.0 KB (2 048 bytes)",
+    );
+    assert.equal(describeAttachmentFilter({}), "");
+  });
+});
+
 describe("formatIntegrityResults", () => {
   const passing: IntegrityCheckResult[] = [
     { type: "email", id: "e1", isValid: true, storedHash: "aa", computedHash: "aa" },
@@ -227,6 +330,12 @@ describe("formatIntegrityResults", () => {
       computedHash: "bb",
     },
   ];
+
+  it("lists every stored hash with showHashes", () => {
+    const out = formatIntegrityResults("e1", passing, { showHashes: true });
+    assert.match(out, /✓ email \[e1\]\n      sha256:   aa\n/);
+    assert.match(out, /✓ attachment invoice\.pdf \[a1\]\n      sha256:   bb$/);
+  });
 
   it("reports a clean run without spelling out hashes", () => {
     const out = formatIntegrityResults("e1", passing);

@@ -35,7 +35,17 @@ describe("loadConfig", () => {
       apiKey: "secret",
       timeoutMs: 30_000,
       maxResponseBytes: 256 * 1024 * 1024,
+      rateLimitWaitMs: 60_000,
     });
+  });
+
+  it("honours a custom rate-limit wait, 0 included, and ignores invalid values", () => {
+    const base = { OPENARCHIVER_BASE_URL: "https://host", OPENARCHIVER_API_KEY: "secret" };
+    const wait = (value: string) =>
+      loadConfig({ ...base, OPENARCHIVER_RATE_LIMIT_WAIT_MS: value } as NodeJS.ProcessEnv).rateLimitWaitMs;
+    assert.equal(wait("0"), 0);
+    assert.equal(wait("90000"), 90_000);
+    for (const bad of ["-1", "abc", ""]) assert.equal(wait(bad), 60_000);
   });
 
   it("honours a custom response size limit and ignores invalid values", () => {
