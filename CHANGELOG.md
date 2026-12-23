@@ -3,6 +3,12 @@
 All notable changes to this project are documented here. Releases before 1.5.0 are described
 in the [GitHub Releases](https://github.com/arnd/openarchiver-mcp/releases).
 
+## 1.7.2
+
+### Changed
+- Dependency updates: `@modelcontextprotocol/sdk` 1.32.2 → 1.32.3, `mailparser` 3.15.4 → 3.15.5,
+  `hono` 4.13.19 → 4.13.28.
+
 ## 1.7.1
 
 ### Changed
