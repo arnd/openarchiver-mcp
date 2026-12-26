@@ -3,6 +3,16 @@
 All notable changes to this project are documented here. Releases before 1.5.0 are described
 in the [GitHub Releases](https://github.com/arnd/openarchiver-mcp/releases).
 
+## Unreleased
+
+### Added
+- `get_email` option `includeAttachmentText`: the text OpenArchiver extracted from each attachment
+  (PDF, Office, text files), each under its own heading, cut to 10 000 characters per attachment and
+  40 000 in all, with the place to continue named. Attachments without text (images, scans without OCR)
+  are named as such. `attachmentIndex` and `attachmentTextOffset` return the rest of one long attachment.
+  The text comes from the search index (the detail endpoint has none), found by sender and sent day
+  and matched by email id; when that fails, `get_email` answers as usual with one line saying why.
+
 ## 1.7.2
 
 ### Changed

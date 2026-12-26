@@ -9,6 +9,16 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { simpleParser } from "mailparser";
 import { z } from "zod";
 import { DEFAULT_ATTACHMENT_SCAN, listAttachments, MAX_ATTACHMENT_SCAN } from "./attachments.js";
+import {
+  ATTACHMENT_TEXT_MAX_CHARS,
+  ATTACHMENT_TEXT_SLICE_CHARS,
+  ATTACHMENT_TEXT_TOTAL_CHARS,
+  formatAttachmentTexts,
+  formatAttachmentTextSlice,
+  lookupIndexedAttachments,
+  matchAttachmentTexts,
+  unavailableLine,
+} from "./attachmentText.js";
 import { OpenArchiverClient, OpenArchiverError } from "./client.js";
 import { loadConfig } from "./config.js";
 import {
@@ -276,7 +286,15 @@ async function main(): Promise<void> {
         "marked; subjects only where they differ). Open another thread message by passing its id to get_email. " +
         "With includeHeaders, also the original header block (Received chain, Authentication-Results, " +
         "DKIM/ARC signatures, List-*, …) for questions about delivery path, spoofing or mailing lists. " +
-        "Long opaque header values (spam-filter state, signature payloads) are shortened unless fullHeaders is set.",
+        "Long opaque header values (spam-filter state, signature payloads) are shortened unless fullHeaders is set. " +
+        "With includeAttachmentText, also the text OpenArchiver extracted from each attachment (PDF, Office, " +
+        `text files; up to ${ATTACHMENT_TEXT_MAX_CHARS} characters per attachment and ${ATTACHMENT_TEXT_TOTAL_CHARS} in all), ` +
+        "so a PDF need not be downloaded with get_attachment; attachments without text (images, scans " +
+        "without OCR) are named as such, and a cut text says where to continue. With attachmentIndex " +
+        `(and optionally attachmentTextOffset), only that attachment's text is returned, up to ${ATTACHMENT_TEXT_SLICE_CHARS} ` +
+        "characters, without the rest of the email: use it to read on in a long attachment. The texts come " +
+        "from the search index, found by sender and sent day; if that lookup fails, the email is " +
+        "returned as usual with one line saying why the texts are missing.",
       inputSchema: {
         id: z.string().min(1).describe("The archived email id, as returned by search_archive."),
         includeHeaders: z
@@ -294,11 +312,58 @@ async function main(): Promise<void> {
               "Authentication-Results, addressing, threading and List-* headers and every signature tag " +
               "are kept in full either way; only opaque base64 payloads are shortened.",
           ),
+        includeAttachmentText: z
+          .boolean()
+          .optional()
+          .describe(
+            "Also return the extracted text of the attachments, after the body (default false; it can be long). " +
+              "Costs one or a few extra search requests.",
+          ),
+        attachmentIndex: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe(
+            "Return only the extracted text of this attachment (its [n] from the attachment list or the " +
+              "attachment-text section) instead of the whole email. Use it to read on where a text was cut.",
+          ),
+        attachmentTextOffset: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe("With attachmentIndex: the character to start at (default 0), as a cut text names it."),
       },
     },
-    async ({ id, includeHeaders, fullHeaders }) => {
+    async ({ id, includeHeaders, fullHeaders, includeAttachmentText, attachmentIndex, attachmentTextOffset }) => {
       try {
-        const detail = await getClient().getEmail(id);
+        if (attachmentTextOffset !== undefined && attachmentIndex === undefined) {
+          return errorResult(new OpenArchiverError("attachmentTextOffset needs attachmentIndex."));
+        }
+        const client = getClient();
+        const detail = await client.getEmail(id);
+        const hasAttachments = (detail.attachments?.length ?? 0) > 0 || detail.hasAttachments === true;
+
+        if (attachmentIndex !== undefined) {
+          const head = [`Subject: ${detail.subject || "(no subject)"}`, `Email id: ${detail.id ?? id}`, ""];
+          if (!hasAttachments) return errorResult(new OpenArchiverError("This email has no attachments."));
+          const found = await lookupIndexedAttachments(client, detail);
+          if (!found.found) return text([...head, unavailableLine(found.reason)].join("\n"));
+          const entries = matchAttachmentTexts(detail.attachments ?? [], found.attachments);
+          const entry = entries[attachmentIndex];
+          if (!entry) {
+            return errorResult(
+              new OpenArchiverError(
+                entries.length === 0
+                  ? "The search index holds no attachment texts for this email."
+                  : `No attachment [${attachmentIndex}]; this email has ${entries.length} (indices 0–${entries.length - 1}).`,
+              ),
+            );
+          }
+          return text([...head, formatAttachmentTextSlice(entry, attachmentTextOffset ?? 0)].join("\n"));
+        }
+
         let body = "";
         let headers = includeHeaders ? "" : undefined;
         let recipients;
@@ -316,7 +381,16 @@ async function main(): Promise<void> {
             bcc: parsedAddresses(parsed.bcc),
           });
         }
-        return text(formatEmail(detail, body, { headers, recipients }));
+        let output = formatEmail(detail, body, { headers, recipients });
+        if (includeAttachmentText && hasAttachments) {
+          const found = await lookupIndexedAttachments(client, detail);
+          output +=
+            "\n\n" +
+            (found.found
+              ? formatAttachmentTexts(matchAttachmentTexts(detail.attachments ?? [], found.attachments))
+              : unavailableLine(found.reason));
+        }
+        return text(output);
       } catch (err) {
         return errorResult(err);
       }
@@ -444,7 +518,7 @@ async function main(): Promise<void> {
         "use this for large binaries to avoid huge base64 in the context. The returned path is only " +
         "usable when this server runs on the same machine as the client (local stdio); the server " +
         "chooses the path itself, so callers cannot point it at arbitrary files. " +
-        "Tip: for PDFs, the extracted text is also searchable and shown via search_archive/get_email.",
+        "Tip: for the text of a PDF or Office file, get_email with includeAttachmentText is usually enough.",
       inputSchema: {
         path: z
           .string()
