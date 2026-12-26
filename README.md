@@ -209,7 +209,7 @@ network access required (the HTTP layer is mocked).
   day can exceed. If the email is not found (not indexed yet, more hits than that, search error),
   `get_email` answers as usual and says in one line why the texts are missing. The index names each
   text only by filename and leaves out attachments whose extraction failed, so texts are paired with
-  the attachment list by name (attachments sharing a name are flagged, as their texts may be swapped),
+  the attachment list by name (same-named attachments get the k-th text of that name in order; OpenArchiver does not guarantee that order, so ones with different texts are flagged),
   and the index cuts every text to `INDEXING_MAX_TEXT_BYTES` (default 1 MB) without marking it.
 - Meilisearch caps `total` at 1000 by default, and OpenArchiver leaves it there: pages beyond the
   first 1000 hits come back empty. Narrow by date or sender to reach older emails.

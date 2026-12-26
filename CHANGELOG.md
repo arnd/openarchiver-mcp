@@ -3,6 +3,14 @@
 All notable changes to this project are documented here. Releases before 1.5.0 are described
 in the [GitHub Releases](https://github.com/arnd/openarchiver-mcp/releases).
 
+## 1.8.1
+
+### Changed
+- `get_email` with `includeAttachmentText` warns about same-named attachments only when they have
+  different, non-empty texts, where a mix-up would matter. Same-named signature images without text
+  no longer get the warning. Its wording now says why: same-named texts are paired in order, which
+  OpenArchiver does not guarantee, though it holds in practice.
+
 ## 1.8.0
 
 ### Added

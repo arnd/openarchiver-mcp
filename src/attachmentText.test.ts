@@ -187,6 +187,18 @@ describe("matchAttachmentTexts", () => {
     );
   });
 
+  it("does not flag shared names whose texts could not be told apart anyway", () => {
+    const flags = (texts: string[]) =>
+      matchAttachmentTexts(
+        texts.map(() => ({ filename: "image001.png" })),
+        texts.map((content) => ({ filename: "image001.png", content })),
+      ).map((e) => e.sharedName);
+    assert.deepEqual(flags(["", " "]), [false, false], "no text at all");
+    assert.deepEqual(flags(["", "LOGO"]), [false, false], "only one has text");
+    assert.deepEqual(flags(["LOGO", "LOGO\r\n"]), [false, false], "same text after normalizing");
+    assert.deepEqual(flags(["LOGO", "OTHER", ""]), [true, true, false], "the empty one stays unflagged");
+  });
+
   it("notices a text cut at the index's default limit", () => {
     const [entry] = matchAttachmentTexts([{ filename: "big.txt" }], [{ filename: "big.txt", content: "x".repeat(1_000_000) }]);
     assert.ok(entry.cappedByIndex);

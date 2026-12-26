@@ -97,7 +97,8 @@ export interface AttachmentText {
   listed: boolean;
   /** Normalized text; undefined when the index has no entry for this attachment. */
   text?: string;
-  /** Another attachment has the same name, so their texts may be swapped. */
+  /** Another attachment has the same name and a different, non-empty text. Same-named texts are
+   * paired in order, which OpenArchiver does not guarantee, so these could be swapped. */
   sharedName: boolean;
   /** The text is as long as the index keeps by default, so it was most likely cut there. */
   cappedByIndex: boolean;
@@ -114,15 +115,14 @@ export function normalizeExtractedText(text: string): string {
 }
 
 /**
- * Pair the attachment list with the index's texts. The index names each text only by filename,
- * in no guaranteed order, and drops attachments whose extraction failed, so the pairing is by
- * name, first unused match first. Texts no listed attachment claims are appended.
+ * Pair the attachment list with the index's texts. The index names each text only by filename
+ * and drops attachments whose extraction failed, so the pairing is by name: the k-th attachment of
+ * a name gets the k-th text of that name. Both lists come from the same database query, so the
+ * order agrees in practice (verified on a live archive), but no ORDER BY guarantees it. Texts no
+ * listed attachment claims are appended.
  */
 export function matchAttachmentTexts(listed: EmailAttachment[], indexed: SearchAttachment[]): AttachmentText[] {
   const used = new Array<boolean>(indexed.length).fill(false);
-  const count = (names: (string | undefined)[], name: string) => names.filter((n) => (n ?? "") === name).length;
-  const listedNames = listed.map((a) => a.filename);
-  const indexedNames = indexed.map((a) => a.filename);
   const entry = (raw: string | undefined) => ({
     text: typeof raw === "string" ? normalizeExtractedText(raw) : undefined,
     cappedByIndex: typeof raw === "string" && Buffer.byteLength(raw, "utf8") > INDEX_TEXT_CAP_BYTES - 4,
@@ -137,7 +137,7 @@ export function matchAttachmentTexts(listed: EmailAttachment[], indexed: SearchA
       filename: attachment.filename || "(unnamed)",
       mimeType: attachment.mimeType,
       listed: true,
-      sharedName: count(listedNames, name) > 1 || count(indexedNames, name) > 1,
+      sharedName: false,
       ...(j >= 0 ? entry(indexed[j].content) : { text: undefined, cappedByIndex: false }),
     };
   });
@@ -148,10 +148,20 @@ export function matchAttachmentTexts(listed: EmailAttachment[], indexed: SearchA
       index: result.length,
       filename: name || "(unnamed)",
       listed: false,
-      sharedName: count(indexedNames, name) > 1,
+      sharedName: false,
       ...entry(candidate.content),
     });
   });
+  // Flag a name only where a swap would show: two or more different texts under it. Same-named
+  // signature images (image001.png, …) mostly have no text, and those need no warning.
+  const textsByName = new Map<string, Set<string>>();
+  for (const e of result) {
+    if (!e.text) continue;
+    const texts = textsByName.get(e.filename) ?? new Set<string>();
+    texts.add(e.text);
+    textsByName.set(e.filename, texts);
+  }
+  for (const e of result) e.sharedName = Boolean(e.text) && (textsByName.get(e.filename)?.size ?? 0) > 1;
   return result;
 }
 
@@ -178,7 +188,10 @@ function heading(entry: AttachmentText, detail: string): string {
 function notes(entry: AttachmentText): string[] {
   const lines: string[] = [];
   if (entry.sharedName) {
-    lines.push("(Several attachments have this name; the search index does not tell their texts apart, so they may be swapped.)");
+    lines.push(
+      "(Other attachments have this name, with different text. The search index tells them apart only by order, " +
+        "which OpenArchiver does not guarantee, so in rare cases their texts may be swapped.)",
+    );
   }
   if (entry.cappedByIndex) {
     lines.push("(The search index keeps at most 1 MB of text per attachment by default; this text most likely ends there.)");
