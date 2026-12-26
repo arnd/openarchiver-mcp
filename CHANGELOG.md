@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. Releases before 1.5.0 are described
 in the [GitHub Releases](https://github.com/arnd/openarchiver-mcp/releases).
 
-## Unreleased
+## 1.8.0
 
 ### Added
 - `get_email` option `includeAttachmentText`: the text OpenArchiver extracted from each attachment
