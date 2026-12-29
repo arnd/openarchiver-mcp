@@ -3,6 +3,11 @@
 All notable changes to this project are documented here. Releases before 1.5.0 are described
 in the [GitHub Releases](https://github.com/arnd/openarchiver-mcp/releases).
 
+## 1.8.2
+
+### Changed
+- Dependency update: `mailparser` 3.15.5 → 3.15.12.
+
 ## 1.8.1
 
 ### Changed
